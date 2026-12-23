@@ -50,7 +50,7 @@ export function runWithDispatcher<T>(env: DispatcherEnvironment, fn: () => T): T
   return environment.run(env, fn);
 }
 export function dispatcherEnvironment(): DispatcherEnvironment {
-  return environment.getStore() ?? process.env;
+  return environment.getStore() ?? (process.env as DispatcherEnvironment);
 }
 export function dispatcherConfigured(env = dispatcherEnvironment()): boolean {
   return Boolean(env.DISPATCHER_TOKEN?.trim());

@@ -20,6 +20,8 @@
  */
 
 import {
+  AuthorizationError,
+  OAuthError,
   OAuthProvider,
   getOAuthApi,
   type AuthRequest,
@@ -109,6 +111,7 @@ export interface Env extends TriageLeaseEnvironment {
   CHATGPT_OAUTH_SCOPES?: string;
   CHATGPT_AUTH_ALLOWED_EMAIL?: string;
   CHATGPT_AUTH_ALLOWED_EMAILS?: string;
+  CHATGPT_EXTENDED_GRANT_EMAIL?: string;
   CHATGPT_AUTH_ACCESS_ISSUER?: string;
   CHATGPT_AUTH_ACCESS_AUD?: string;
   CHATGPT_DIRECT_ALLOW_MUTATING_TOOLS?: string;
@@ -871,10 +874,10 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   } catch (error) {
     // Never log the request URL, provider error text, state, PKCE challenge or
     // identity. Provider errors can contain attacker-controlled input.
-    const providerMessage = error instanceof Error ? error.message : "";
-    const reason = providerMessage === "Invalid client. The clientId provided does not match to this client."
+    const providerMessage = error instanceof AuthorizationError ? error.description : "";
+    const reason = providerMessage === "Invalid client_id"
       ? "client_registration_missing"
-      : providerMessage === "Invalid redirect URI. The redirect URI provided does not match any registered URI for this client."
+      : providerMessage === "Invalid redirect URI"
         ? "redirect_uri_mismatch"
         : providerMessage === "The plain PKCE method is not allowed. Use S256 instead."
           ? "pkce_method_rejected"
@@ -1502,6 +1505,8 @@ function getChatGptOAuthOptions(env: Env): OAuthProviderOptions<Env> {
   const resource = getChatGptMcpResource(env);
   const authServer = getChatGptAuthorizationServer(env);
   const scopes = getChatGptScopes(env);
+  const extendedEmail = normalizeEmail(env.CHATGPT_EXTENDED_GRANT_EMAIL);
+  const idleSeconds = 90 * 86400;
 
   return {
     apiRoute: "/mcp",
@@ -1512,15 +1517,26 @@ function getChatGptOAuthOptions(env: Env): OAuthProviderOptions<Env> {
     clientRegistrationEndpoint: `${authServer}/register`,
     // ChatGPT retains its DCR client ID across user reconnects. The provider's
     // 90-day default silently deletes that metadata and strands valid grants.
-    // Registration metadata is not an access credential: Access identity,
-    // exact redirects, PKCE, and normal token/grant expiry remain unchanged.
     clientRegistrationTTL: undefined,
+    accessTokenTTL: 3600,
+    refreshTokenTTL: 30 * 86400,
+    async tokenExchangeCallback({ grantType, userId, props, scope }) {
+      // Only this allowlisted identity on the existing scope can roll forward.
+      // Unselected grants retain their fixed expiry on refresh.
+      if (!extendedEmail || normalizeEmail(userId) !== extendedEmail) return;
+      if (normalizeEmail(userFromOAuthProps(props)) !== extendedEmail ||
+          !allowedAccessEmails(env).has(extendedEmail)) {
+        throw new OAuthError("invalid_grant", { description: "Access no longer allowed." });
+      }
+      if (scope.length !== 1 || scope[0] !== "superops.read" || !scopes.includes(scope[0])) return;
+      if (grantType === "authorization_code") return { refreshTokenTTL: idleSeconds };
+      if (grantType === "refresh_token") return { refreshTokenIdleTTL: idleSeconds };
+    },
     scopesSupported: scopes,
-    allowPlainPKCE: false,
+    requiredScopes: scopes,
     resourceMetadata: {
       resource,
       authorization_servers: [authServer],
-      scopes_supported: scopes,
       bearer_methods_supported: ["header"],
       resource_name: "SuperOps MCP",
     },
@@ -1554,6 +1570,13 @@ export default {
     return runWithTriageLeaseEnvironment(env, () => captureGraphql(env, ctx, async () => {
       const url = new URL(request.url);
       if (isChatGptDirectRequest(url, env)) {
+        // Existing clients also discover this single resource at the origin.
+        // The v1 provider serves RFC 9728 metadata at the resource-specific path.
+        if (url.pathname === "/.well-known/oauth-protected-resource" &&
+            (request.method === "GET" || request.method === "OPTIONS")) {
+          url.pathname += new URL(getChatGptMcpResource(env)).pathname;
+          request = new Request(url, request);
+        }
         return getChatGptOAuthProvider(env).fetch(
           request,
           env,

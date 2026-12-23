@@ -416,12 +416,18 @@ async function registerChatGptClient(env: Env): Promise<string> {
 }
 
 async function getOAuthAccessToken(
+  env: Env, options?: { clientId?: string; email?: string }
+): Promise<string> {
+  return (await getOAuthTokens(env, options)).access_token;
+}
+
+async function getOAuthTokens(
   env: Env,
   {
     clientId,
     email = ALLOWED_EMAIL,
   }: { clientId?: string; email?: string } = {}
-): Promise<string> {
+): Promise<{access_token: string; refresh_token: string; expires_in: number; clientId: string}> {
   const resolvedClientId = clientId ?? (await registerChatGptClient(env));
   const verifier = "test-verifier-abcdefghijklmnopqrstuvwxyz0123456789";
   const challenge = await pkceChallenge(verifier);
@@ -475,7 +481,9 @@ async function getOAuthAccessToken(
 
   expect(tokenRes.status).toBe(200);
   const tokenJson = (await tokenRes.json()) as {
-    access_token?: string;
+    access_token: string;
+    refresh_token: string;
+    expires_in: number;
     token_type?: string;
     scope?: string;
     resource?: string;
@@ -484,7 +492,18 @@ async function getOAuthAccessToken(
   expect(tokenJson.token_type).toBe("bearer");
   expect(tokenJson.scope).toBe("superops.read");
   expect(tokenJson.resource).toBe(MCP_RESOURCE);
-  return tokenJson.access_token!;
+  expect(tokenJson.refresh_token).toBeTruthy();
+  return {...tokenJson, clientId: resolvedClientId};
+}
+
+async function rotateGrant(env: Env, clientId: string, refreshToken: string) {
+  const res = await worker.fetch(new Request(`${AUTH_SERVER}/token`, {
+    method: "POST", body: new URLSearchParams({
+      grant_type: "refresh_token", client_id: clientId,
+      refresh_token: refreshToken, resource: MCP_RESOURCE,
+    }),
+  }), env);
+  return await res.json() as {refresh_token: string; expires_in: number; error?: string};
 }
 
 async function requestToolsWithOAuthAccessToken(
@@ -2009,6 +2028,10 @@ describe("Cloudflare Worker entrypoint", () => {
     expect(protectedResource.resource).toBe(MCP_RESOURCE);
     expect(protectedResource.authorization_servers).toEqual([AUTH_SERVER]);
     expect(protectedResource.scopes_supported).toEqual(["superops.read"]);
+    const canonical = await worker.fetch(
+      new Request(`${AUTH_SERVER}/.well-known/oauth-protected-resource/mcp`), env
+    );
+    expect(await canonical.json()).toEqual(protectedResource);
 
     const authServerRes = await worker.fetch(
       new Request(`${AUTH_SERVER}/.well-known/oauth-authorization-server`),
@@ -2088,6 +2111,55 @@ describe("Cloudflare Worker entrypoint", () => {
 
     const res = await worker.fetch(new Request(authorizeUrl), env);
     expect(res.status).toBe(403);
+  });
+
+  it.each([true, false])("renews the selected grant for 90 days of inactivity (selected at issue: %s)", async selected => {
+    const env = chatGptEnv({ CHATGPT_EXTENDED_GRANT_EMAIL: selected ? ALLOWED_EMAIL : undefined });
+    const first = await getOAuthTokens(env);
+    expect(first.expires_in).toBe(3600);
+    env.CHATGPT_EXTENDED_GRANT_EMAIL = ALLOWED_EMAIL;
+    const start = Date.now();
+    const day = 86400000;
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const firstDay = selected ? 85 : 15;
+      clock.mockReturnValue(start + firstDay * day);
+      const second = await rotateGrant(env, first.clientId, first.refresh_token);
+      expect(second.expires_in).toBe(3600);
+      expect(second.refresh_token).toBeTruthy();
+      expect(second.refresh_token).not.toEqual(first.refresh_token);
+      clock.mockReturnValue(start + (firstDay + 89) * day);
+      const third = await rotateGrant(env, first.clientId, second.refresh_token);
+      expect(third.expires_in).toBe(3600);
+      clock.mockReturnValue(start + (firstDay + 89 + 91) * day);
+      expect((await rotateGrant(env, first.clientId, third.refresh_token)).error).toBe("invalid_grant");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps another allowed user's fixed 30 days even after refresh", async () => {
+    const env = chatGptEnv({
+      CHATGPT_AUTH_ALLOWED_EMAILS: ADDITIONAL_ALLOWED_EMAIL, CHATGPT_EXTENDED_GRANT_EMAIL: ALLOWED_EMAIL,
+    });
+    const first = await getOAuthTokens(env, {email: ADDITIONAL_ALLOWED_EMAIL});
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start + 20 * 86400000);
+    try {
+      const next = await rotateGrant(env, first.clientId, first.refresh_token);
+      expect(next.expires_in).toBe(3600);
+      clock.mockReturnValue(start + 31 * 86400000);
+      expect((await rotateGrant(env, first.clientId, next.refresh_token)).error).toBe("invalid_grant");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("denies renewal after the selected identity loses access", async () => {
+    const env = chatGptEnv({CHATGPT_EXTENDED_GRANT_EMAIL: ALLOWED_EMAIL});
+    const first = await getOAuthTokens(env);
+    env.CHATGPT_AUTH_ALLOWED_EMAIL = ADDITIONAL_ALLOWED_EMAIL;
+    expect((await rotateGrant(env, first.clientId, first.refresh_token)).error).toBe("invalid_grant");
   });
 
   it("retains DCR client metadata past 90 days without extending access tokens or grants", async () => {
