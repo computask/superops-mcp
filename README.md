@@ -112,9 +112,13 @@ mechanism rather than committing it to this file.
 ### Direct ChatGPT sign-in: registration lifetime and recovery
 
 ChatGPT reuses its dynamically registered OAuth client ID across reconnects.
-Client registration metadata therefore has no automatic expiry; access tokens
-and refresh-token grants retain the provider's normal expiry. Cloudflare Access,
-the staff allowlist, exact registered callback matching and S256 PKCE are unchanged.
+Client registration metadata therefore has no automatic expiry. Access tokens
+last one hour. A successful refresh resets the 90-day inactivity period for
+the allowlisted user selected by `CHATGPT_EXTENDED_GRANT_EMAIL` on the single
+`superops.read` scope. An existing valid grant switches on its next successful
+refresh. Other users keep a fixed 30-day grant. A refresh never revives an
+expired grant. Cloudflare Access, the staff allowlist, registered callbacks
+and S256 PKCE still apply.
 Existing KV registrations retain their old TTL until separately migrated: changing
 the code does not resurrect a missing registration or remove existing KV expiry.
 
