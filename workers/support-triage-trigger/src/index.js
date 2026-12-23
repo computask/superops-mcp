@@ -192,6 +192,7 @@ function loadConfig(env) {
     graphClientId: get(env, "GRAPH_CLIENT_ID"),
     graphClientSecret: get(env, "GRAPH_CLIENT_SECRET"),
     graphSupportMailboxUpn: get(env, "GRAPH_SUPPORT_MAILBOX_UPN"),
+    graphTaskGroupMailboxUpn: get(env, "GRAPH_TASKGROUP_MAILBOX_UPN"),
     graphWebhookClientState: get(env, "GRAPH_WEBHOOK_CLIENT_STATE"),
     graphNotificationUrl: get(env, "GRAPH_NOTIFICATION_URL"),
     graphLifecycleNotificationUrl: get(env, "GRAPH_LIFECYCLE_NOTIFICATION_URL") ?? get(env, "GRAPH_NOTIFICATION_URL"),
@@ -306,10 +307,23 @@ function graphResourceForMailbox(upn) {
   return `/users/${encodeURIComponent(upn)}/mailFolders('inbox')/messages`;
 }
 __name(graphResourceForMailbox, "graphResourceForMailbox");
+function hasTaskGroupInbox(config) {
+  return Boolean(config.graphTaskGroupMailboxUpn && config.graphSupportMailboxUpn &&
+    config.graphTaskGroupMailboxUpn.toLowerCase() !== config.graphSupportMailboxUpn.toLowerCase());
+}
+// Keep the original subscription and cursor in place in supportdesk-global.
+// Only Graph discovery has a mailbox dimension. Dispatch remains a single queue.
+function graphInboxes(state, config) {
+  const inboxes = [{ inbox: state, upn: config.graphSupportMailboxUpn }];
+  if (hasTaskGroupInbox(config)) inboxes.push({ inbox: state.taskGroupInbox, upn: config.graphTaskGroupMailboxUpn });
+  return inboxes;
+}
 var GraphSubscriptionManager = class {
   constructor(config, fetcher = boundWorkerFetch, logger2) {
     this.config = config;
-    this.fetcher = fetcher;
+    // One stalled Graph call must not hold both Inboxes and the queue indefinitely.
+    this.fetcher = hasTaskGroupInbox(config) ?
+      (input, init) => fetcher(input, { ...init, signal: AbortSignal.timeout(8000) }) : fetcher;
     this.logger = logger2;
   }
   config;
@@ -318,7 +332,7 @@ var GraphSubscriptionManager = class {
   static {
     __name(this, "GraphSubscriptionManager");
   }
-  async ensure(existing, now, force = false) {
+  async ensure(existing, now, force = false, upn = this.config.graphSupportMailboxUpn) {
     this.assertConfigured();
     if (!force && existing && this.expiresAfterRenewalWindow(existing, now)) {
       return existing;
@@ -340,11 +354,11 @@ var GraphSubscriptionManager = class {
           expired: existingExpired
         });
         if (!existingExpired && errorMessage.includes("about to expire")) {
-          return this.replace(existing, token, now);
+          return this.replace(existing, token, now, upn);
         }
       }
     }
-    return this.create(token, now);
+    return this.create(token, now, upn);
   }
   async recoverLifecycle(existing, event, now) {
     this.assertConfigured();
@@ -380,10 +394,10 @@ var GraphSubscriptionManager = class {
    * coordinator; notification/resource deduplication prevents a sweep from
    * creating a second batch for a message already delivered by Graph.
    */
-  async listRecentEmailNotifications(since, maxMessages) {
+  async listRecentEmailNotifications(since, maxMessages, upn = this.config.graphSupportMailboxUpn) {
     this.assertConfigured();
     const token = await this.getAccessToken();
-    const resource = graphResourceForMailbox(this.config.graphSupportMailboxUpn);
+    const resource = graphResourceForMailbox(upn);
     const url = new URL(`${this.apiBase()}${resource}`);
     url.searchParams.set("$select", "id,createdDateTime,receivedDateTime");
     url.searchParams.set(
@@ -441,7 +455,15 @@ var GraphSubscriptionManager = class {
   apiBase() {
     return this.config.graphApiBaseUrl.replace(/\/$/, "");
   }
-  async getAccessToken() {
+  // Each coordinator invocation constructs a fresh manager. Share one acquisition
+  // across concurrent Inbox reads in this invocation only, never in storage.
+  getAccessToken() {
+    return this.tokenRequest ??= this.requestToken().catch(error => {
+      this.tokenRequest = void 0;
+      throw error;
+    });
+  }
+  async requestToken() {
     const response = await this.fetcher(
       `https://login.microsoftonline.com/${encodeURIComponent(this.config.graphTenantId)}/oauth2/v2.0/token`,
       {
@@ -464,7 +486,7 @@ var GraphSubscriptionManager = class {
     }
     return body.access_token;
   }
-  async create(token, now) {
+  async create(token, now, upn = this.config.graphSupportMailboxUpn) {
     const expirationDateTime = new Date(now + this.config.subscriptionLifetimeMs).toISOString();
     const response = await this.fetcher(`${this.apiBase()}/subscriptions`, {
       method: "POST",
@@ -476,7 +498,7 @@ var GraphSubscriptionManager = class {
         changeType: "created",
         notificationUrl: this.config.graphNotificationUrl,
         lifecycleNotificationUrl: this.config.graphLifecycleNotificationUrl,
-        resource: graphResourceForMailbox(this.config.graphSupportMailboxUpn),
+        resource: graphResourceForMailbox(upn),
         expirationDateTime,
         clientState: this.config.graphWebhookClientState
       })
@@ -486,8 +508,8 @@ var GraphSubscriptionManager = class {
     }
     return asSubscription(await response.json());
   }
-  async replace(existing, token, now) {
-    const replacement = await this.create(token, now);
+  async replace(existing, token, now, upn) {
+    const replacement = await this.create(token, now, upn);
     try {
       await this.remove(existing.id, token);
     } catch (error) {
@@ -1417,6 +1439,21 @@ function normalizedHistoryEntry(value) {
   return entry;
 }
 __name(normalizedHistoryEntry, "normalizedHistoryEntry");
+function initialInboxState() {
+  return {
+    subscription: null,
+    pendingGraphLifecycle: null,
+    lastSubscriptionErrorAt: null,
+    lastSubscriptionErrorStatus: null,
+    lastGraphSweepAt: null,
+    lastGraphSweepMessageCount: 0,
+    lastGraphSweepPartial: false,
+    lastGraphSweepErrorAt: null,
+    lastGraphSweepErrorStatus: null,
+    lastCreatedWebhookAt: null,
+    lastNewMessageSignalAt: null
+  };
+}
 function createInitialState() {
   return {
     seenNotificationFingerprints: [],
@@ -1447,7 +1484,8 @@ function createInitialState() {
     dispatchHistorySequence: 0,
     dispatchHistory: [],
     lastHistoryPrunedAt: null,
-    subscription: null,
+    ...initialInboxState(),
+    taskGroupInbox: initialInboxState(),
     lastNotificationBatchAt: null,
     lastAcceptedNotificationAt: null,
     lastRejectedNotificationAt: null,
@@ -1455,9 +1493,6 @@ function createInitialState() {
     acceptedNotificationCount: 0,
     rejectedNotificationCount: 0,
     duplicateNotificationCount: 0,
-    lastGraphSweepAt: null,
-    lastGraphSweepMessageCount: 0,
-    lastGraphSweepErrorAt: null,
     pendingTicketOutcomes: null,
     runWriteLeases: [],
     acceptedRunLeaseUnknown: false,
@@ -1510,6 +1545,7 @@ function normalizeState(value) {
   const normalized = {
     ...initial,
     ...value,
+    taskGroupInbox: { ...initial.taskGroupInbox, ...value?.taskGroupInbox },
     runWriteLeases: Array.isArray(value?.runWriteLeases) ? value.runWriteLeases.filter(lease =>
       isRecord(lease) && typeof lease.triggerId === "string" && Number.isInteger(lease.attempt) &&
       Number.isFinite(lease.issuedAt) && Number.isFinite(lease.expiresAt) &&
@@ -1727,21 +1763,37 @@ function registerCreatedNotification(state, config, now, lookbackMs) {
   }
 }
 __name(registerCreatedNotification, "registerCreatedNotification");
-function registerNotifications(state, collection, expectedClientState, config, now, lookbackMs = config.newEmailLookbackMs) {
+function registerNotifications(state, collection, expectedClientState, config, now, lookbackMs = config.newEmailLookbackMs, sweepInbox = null) {
   cleanupSeen(state, now);
   if (collection.value.length > 0) state.lastNotificationBatchAt = now;
   let accepted = 0;
   let duplicates = 0;
   let rejected = 0;
   const lifecycleEvents = [];
+  const dualInbox = hasTaskGroupInbox(config);
   for (const [index, notification] of collection.value.entries()) {
-    if (!expectedClientState || !equalSecret(expectedClientState, notification.clientState)) {
+    // Only the internal sweep can supply an inbox directly. In dual mode a
+    // webhook must match a current subscription, even for lifecycle events.
+    const inbox = sweepInbox ?? (!dualInbox ? state :
+      notification.subscriptionId && notification.subscriptionId === state.subscription?.id ? state :
+      notification.subscriptionId && notification.subscriptionId === state.taskGroupInbox.subscription?.id ? state.taskGroupInbox : null);
+    if (!inbox || !expectedClientState || !equalSecret(expectedClientState, notification.clientState)) {
       rejected += 1;
       state.rejectedNotificationCount = increment(state.rejectedNotificationCount);
       state.lastRejectedNotificationAt = now;
       continue;
     }
-    const fingerprint = notificationFingerprint(notification, index);
+    if (dualInbox && ["missed", "subscriptionRemoved", "reauthorizationRequired"].includes(notification.lifecycleEvent)) {
+      // The next maintenance tick renews or replaces only this subscription.
+      // The regular safety sweep runs regardless. Lifecycle events are not mail.
+      lifecycleEvents.push(notification.lifecycleEvent);
+      if (notification.lifecycleEvent !== "missed" && inbox.pendingGraphLifecycle !== "subscriptionRemoved") {
+        inbox.pendingGraphLifecycle = notification.lifecycleEvent;
+      }
+      continue;
+    }
+    if (!sweepInbox && notification.changeType === "created") inbox.lastCreatedWebhookAt = now;
+    const fingerprint = (inbox === state ? "" : "tg:") + notificationFingerprint(notification, index);
     if (state.seenNotificationFingerprints.some((item) => item.fingerprint === fingerprint)) {
       duplicates += 1;
       state.duplicateNotificationCount = increment(state.duplicateNotificationCount);
@@ -1761,6 +1813,7 @@ function registerNotifications(state, collection, expectedClientState, config, n
       continue;
     }
     accepted += 1;
+    inbox.lastNewMessageSignalAt = now;
     state.acceptedNotificationCount = increment(state.acceptedNotificationCount);
     state.lastAcceptedNotificationAt = now;
     registerCreatedNotification(state, config, now, lookbackMs);
@@ -4275,86 +4328,102 @@ var CoordinatorEngine = class {
       12e4,
       this.deps.config.debounceMs + this.deps.config.fastIngestionGraceMs
     );
-    const since = state.lastGraphSweepAt === null ? Math.max(0, now - this.deps.config.graphSweepLookbackMs) : Math.max(0, state.lastGraphSweepAt - overlapMs);
-    try {
-      const sweep = await this.deps.graph.listRecentEmailNotifications(
-        since,
-        this.deps.config.graphSweepMaxMessages
-      );
-      recoverOrphanedAwaitingResult(state, this.deps.config, now);
-      recoverStaleRetryState(state, this.deps.config, now);
-      if (!state.pending) {
-        promoteDueDeferredDispatch(state, now, this.deps.config, false);
-      }
-      const wasFrozen = currentBatchIsFrozen(state);
-      const result = registerNotifications(
-        state,
-        { value: sweep.notifications },
-        this.deps.config.graphWebhookClientState,
-        this.deps.config,
-        now,
-        this.deps.config.newEmailLookbackMs
-      );
-      blockPendingIfAttentionOverlaps(state, this.deps.config, now);
-      refreshQueuedAttentionBlock(state, this.deps.config);
-      parkRetryForDisjointQueue(state, now, this.deps.config);
-      recordNotificationRegistration(state, this.deps.config, result, wasFrozen, now);
-      refreshQueuedAttentionBlock(state, this.deps.config);
-      state.lastGraphSweepAt = now;
-      state.lastGraphSweepMessageCount = sweep.notifications.length;
-      state.lastGraphSweepErrorAt = null;
-      await this.deps.store.save(state);
-      const scheduledAt = nextScheduledAt(state, now, this.deps.config);
-      if (scheduledAt !== void 0) await this.deps.store.setAlarm(scheduledAt);
-      this.deps.logger?.info("graph_message_sweep_completed", {
-        discovered: sweep.notifications.length,
-        partial: sweep.partial,
-        accepted: result.accepted,
-        duplicates: result.duplicates,
-        rejected: result.rejected,
-        scheduledAtPresent: scheduledAt !== void 0
-      });
-      return {
-        status: "updated",
-        discovered: sweep.notifications.length,
-        accepted: result.accepted,
-        duplicates: result.duplicates,
-        rejected: result.rejected,
-        partial: sweep.partial
-      };
-    } catch (error) {
-      state.lastGraphSweepErrorAt = now;
-      markFailure(state, "subscription", now);
-      await this.deps.store.save(state);
-      this.deps.logger?.warn("graph_message_sweep_failed", {
-        reason: error instanceof GraphApiError ? "request" : "unknown",
-        status: error instanceof GraphApiError ? error.status : null
-      });
-      return { status: "failed", ...empty, ...graphFailureHistoryDetails(error) };
+    const config = this.deps.config;
+    const targets = graphInboxes(state, config);
+    const reads = await Promise.allSettled(targets.map(async ({ inbox, upn }) => {
+      // Start the second Inbox with the normal overlap, never a historical replay.
+      const initialMs = inbox === state ? config.graphSweepLookbackMs : Math.min(overlapMs, config.graphSweepLookbackMs);
+      const since = Math.max(0, inbox.lastGraphSweepAt === null ? now - initialMs : inbox.lastGraphSweepAt - overlapMs);
+      return this.deps.graph.listRecentEmailNotifications(since, config.graphSweepMaxMessages, upn);
+    }));
+    const failed = reads.find(read => read.status === "rejected");
+    const anyRead = reads.some(read => read.status === "fulfilled");
+    const result = { ...empty, partial: Boolean(failed && anyRead) };
+    if (anyRead) {
+      recoverOrphanedAwaitingResult(state, config, now);
+      recoverStaleRetryState(state, config, now);
+      if (!state.pending) promoteDueDeferredDispatch(state, now, config, false);
     }
+    const wasFrozen = currentBatchIsFrozen(state);
+    for (const [index, read] of reads.entries()) {
+      const { inbox } = targets[index];
+      if (read.status === "rejected") {
+        inbox.lastGraphSweepErrorAt = now;
+        inbox.lastGraphSweepErrorStatus = read.reason instanceof GraphApiError ? read.reason.status : null;
+        continue;
+      }
+      const sweep = read.value;
+      const registered = registerNotifications(state, { value: sweep.notifications },
+        config.graphWebhookClientState, config, now, config.newEmailLookbackMs, inbox);
+      inbox.lastGraphSweepAt = now;
+      inbox.lastGraphSweepMessageCount = sweep.notifications.length;
+      inbox.lastGraphSweepPartial = sweep.partial;
+      inbox.lastGraphSweepErrorAt = null;
+      inbox.lastGraphSweepErrorStatus = null;
+      result.discovered += sweep.notifications.length;
+      result.accepted += registered.accepted;
+      result.duplicates += registered.duplicates;
+      result.rejected += registered.rejected;
+      result.partial ||= sweep.partial;
+    }
+    if (anyRead) {
+      blockPendingIfAttentionOverlaps(state, config, now);
+      refreshQueuedAttentionBlock(state, config);
+      parkRetryForDisjointQueue(state, now, config);
+      recordNotificationRegistration(state, config, result, wasFrozen, now);
+      refreshQueuedAttentionBlock(state, config);
+    }
+    if (failed) markFailure(state, "subscription", now);
+    await this.deps.store.save(state);
+    const scheduledAt = nextScheduledAt(state, now, config);
+    if (scheduledAt !== void 0) await this.deps.store.setAlarm(scheduledAt);
+    if (failed) {
+      this.deps.logger?.warn("graph_message_sweep_failed", {
+        status: failed.reason instanceof GraphApiError ? failed.reason.status : null, partial: result.partial
+      });
+      return { status: "failed", ...result, ...graphFailureHistoryDetails(failed.reason) };
+    }
+    this.deps.logger?.info("graph_message_sweep_completed", { ...result, scheduledAtPresent: scheduledAt !== void 0 });
+    return { status: "updated", ...result };
   }
   async maintainSubscription() {
-    if (!this.deps.config.enabled) return { status: "disabled" };
-    if (!this.deps.graph || missingGraphConfiguration(this.deps.config).length > 0) {
+    const config = this.deps.config;
+    if (!config.enabled) return { status: "disabled" };
+    if (!this.deps.graph || missingGraphConfiguration(config).length > 0) {
       return { status: "not_configured" };
     }
     const now = this.now();
     const state = normalizeState(await this.deps.store.load());
-    try {
-      state.subscription = await this.deps.graph.ensure(state.subscription, now);
-      state.lastFailure = null;
-      state.lifecycleRecoveryRequested = false;
-      await this.deps.store.save(state);
-      return { status: "updated" };
-    } catch (error) {
-      markFailure(state, "subscription", now);
-      await this.deps.store.save(state);
-      this.deps.logger?.warn("graph_subscription_maintenance_failed", {
-        reason: error instanceof GraphConfigurationError ? "configuration" : "request",
-        ...error instanceof GraphApiError ? { operation: error.operation, status: error.status, ...error.metadata } : {}
-      });
-      return { status: "failed", ...graphFailureHistoryDetails(error) };
+    const targets = graphInboxes(state, config);
+    const updates = await Promise.allSettled(targets.map(async ({ inbox, upn }) => {
+      const existing = inbox.pendingGraphLifecycle === "subscriptionRemoved" ? null : inbox.subscription;
+      return this.deps.graph.ensure(existing, now, inbox.pendingGraphLifecycle === "reauthorizationRequired", upn);
+    }));
+    for (const [index, update] of updates.entries()) {
+      const { inbox } = targets[index];
+      if (update.status === "rejected") {
+        inbox.lastSubscriptionErrorAt = now;
+        inbox.lastSubscriptionErrorStatus = update.reason instanceof GraphApiError ? update.reason.status : null;
+        continue;
+      }
+      inbox.subscription = update.value;
+      inbox.pendingGraphLifecycle = null;
+      inbox.lastSubscriptionErrorAt = null;
+      inbox.lastSubscriptionErrorStatus = null;
+      if (inbox === state) state.lifecycleRecoveryRequested = false;
     }
+    const failed = updates.find(update => update.status === "rejected");
+    if (failed) markFailure(state, "subscription", now);
+    else state.lastFailure = null;
+    await this.deps.store.save(state);
+    if (failed) {
+      this.deps.logger?.warn("graph_subscription_maintenance_failed", {
+        reason: failed.reason instanceof GraphConfigurationError ? "configuration" : "request",
+        status: failed.reason instanceof GraphApiError ? failed.reason.status : null
+      });
+      return { status: "failed", ...graphFailureHistoryDetails(failed.reason) };
+    }
+    return { status: "updated" };
   }
   async processAlarm() {
     const now = this.now();
@@ -7298,6 +7367,21 @@ function safeCoordinatorStateFields(state, now) {
   };
 }
 __name(safeCoordinatorStateFields, "safeCoordinatorStateFields");
+function safeInboxStatus(inbox) {
+  const iso = value => Number.isFinite(value) ? new Date(value).toISOString() : null;
+  return {
+    subscriptionExpiresAt: iso(Date.parse(inbox.subscription?.expirationDateTime)),
+    subscriptionErrorAt: iso(inbox.lastSubscriptionErrorAt),
+    subscriptionErrorStatus: inbox.lastSubscriptionErrorStatus,
+    recoveryPending: Boolean(inbox.pendingGraphLifecycle),
+    lastSweepAt: iso(inbox.lastGraphSweepAt),
+    sweepPartial: inbox.lastGraphSweepPartial,
+    sweepErrorAt: iso(inbox.lastGraphSweepErrorAt),
+    sweepErrorStatus: inbox.lastGraphSweepErrorStatus,
+    lastCreatedWebhookAt: iso(inbox.lastCreatedWebhookAt),
+    lastNewMessageSignalAt: iso(inbox.lastNewMessageSignalAt)
+  };
+}
 function safeCoordinatorStatus(state, now, dispatchHistory = state.dispatchHistory.slice(-MAX_DISPATCH_HISTORY), dispatchHistoryCount = state.dispatchHistory.length) {
   const lastResultTiming = [...dispatchHistory].reverse().find((entry) => entry.event === "result_callback_received");
   return {
@@ -8239,7 +8323,10 @@ var TriageCoordinator = class {
         state.dispatchHistory.length
       );
       const age = state.executionPhase === "awaiting_result" ? acceptedRunAgeMs(state, Date.now()) : null;
-      return json({...status, runLease: {protocol: RUN_LEASE_PROTOCOL, recoveryEnabled: config.runLeaseExpiryEnabled,
+      return json({...status, mailboxes: {
+        primary: safeInboxStatus(state),
+        secondary: hasTaskGroupInbox(config) ? safeInboxStatus(state.taskGroupInbox) : null
+      }, runLease: {protocol: RUN_LEASE_PROTOCOL, recoveryEnabled: config.runLeaseExpiryEnabled,
         acceptedAgeMs: age, expiresAt: state.lastAcceptedTrigger?.acceptedAt ? new Date(Date.parse(state.lastAcceptedTrigger.acceptedAt) + config.acceptedRunMaxAgeMs).toISOString() : null,
         stalled: age !== null && age >= config.acceptedRunMaxAgeMs,
         reason: age !== null && age >= config.acceptedRunMaxAgeMs ? "awaiting_expiry_recovery_or_guard_readiness" : null}});

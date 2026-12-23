@@ -1,5 +1,28 @@
 # Email triage trigger — Git deployment
 
+23 December 2026, two support Inboxes. The live module before this change
+matched the Git source at 2e66dea (SHA-256
+6c19d7804be2d196dbc453027afaa230ba1a4b0a9f0d540998d76021f7715934).
+The current reviewed digest is recorded below and checked by `verify.mjs`.
+The original subscription and sweep cursor remain in place. The additional
+`GRAPH_TASKGROUP_MAILBOX_UPN` uses a separate subscription and cursor in the
+same coordinator. The existing minute cron maintains both, and reads only message
+IDs and timestamps from each Inbox. A failed read never advances that Inbox's
+cursor. The first Task Group sweep uses the normal two-minute overlap.
+Each webhook must match the shared client state and an active subscription ID.
+Removal and reauthorization events are handled for that subscription at the next
+maintenance tick. Neither creates a ticket batch. Both mailboxes use the same
+bounded EMAIL search, Agent, retry rules and write guards. No history is replayed.
+
+`/health` exposes timing and error status under `coordinator.mailboxes.primary`
+(CompuTask) and `secondary` (Task Group), without message or subscription IDs.
+The original top-level coordinator sweep fields describe CompuTask. A failed
+combined sweep can still include accepted mail for the healthy Inbox. A partial
+page is flagged. No more than the configured limit is requested per Inbox.
+Inspect both subscriptions and both fresh sweep timestamps after publishing.
+The synthetic mailbox tests exercise migration, notification deduplication,
+busy queues, denied reads, separate renewal and recovery, and disabled mode.
+
 20 October 2026 pre-write reassessment: `triage-prewrite-reassessment-v1`
 allows at most two fresh assessments within one immutable ten-minute deadline
 after a correlated provider `run_failed`. Eligibility requires a complete frozen
@@ -178,7 +201,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-6c19d7804be2d196dbc453027afaa230ba1a4b0a9f0d540998d76021f7715934.
+1b0b96a11ac89bdce03947825a07d8f4ecb2502f46887dd6f67bc425a25b04ce.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

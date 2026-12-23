@@ -7,11 +7,14 @@ const require=createRequire(import.meta.url);
 const wranglerRequire=createRequire(require.resolve('wrangler/package.json'));
 const {Miniflare}=wranglerRequire('miniflare');
 const code=readFileSync(new URL('./src/index.js',import.meta.url));
-assert.equal(createHash('sha256').update(code).digest('hex'),'6c19d7804be2d196dbc453027afaa230ba1a4b0a9f0d540998d76021f7715934','Reviewed production module must match the provenance record');
+assert.equal(createHash('sha256').update(code).digest('hex'),'1b0b96a11ac89bdce03947825a07d8f4ecb2502f46887dd6f67bc425a25b04ce','Reviewed production module must match the provenance record');
 const config=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 assert.equal(config.name,'support-triage-trigger');
 assert.equal(config.no_bundle,true);
 assert.equal(config.vars.TRIAGE_TRIGGER_SCOPE_MODE,'new-email-tickets');
+assert.equal(config.vars.GRAPH_SUPPORT_MAILBOX_UPN,'supportdesk@computask.co.uk');
+assert.equal(config.vars.GRAPH_TASKGROUP_MAILBOX_UPN,'supportdesk@taskgroup.co.uk');
+assert.deepEqual(config.triggers.crons,['* * * * *']);
 assert.equal(config.vars.TRIAGE_RECONCILIATION_ELIGIBILITY_SEPARATION_ENABLED,'true');
 assert.equal(config.vars.TRIAGE_ATTENTION_TAIL_ISOLATION_ENABLED,'true');
 assert.deepEqual(config.durable_objects.bindings,[{name:'TRIAGE_COORDINATOR',class_name:'TriageCoordinator'},
@@ -31,6 +34,9 @@ try {
   const health=await (await mf.dispatchFetch('http://local/health')).json();
   assert.equal(health.ok,true);assert.equal(health.automatedTriageTriggerEnabled,false);
   assert.equal(health.triageAgentCaptureEnabled,true);
+  assert.equal(health.coordinator.mailboxes.primary.lastSweepAt,null);
+  assert.equal(health.coordinator.mailboxes.secondary.lastSweepAt,null);
+  assert(!JSON.stringify(health).includes('supportdesk@'));
   assert.equal(health.triageAttentionTailIsolationEnabled,true);
   assert.equal(health.triagePendingReadStatusProtocol,'dispatcher-read-status-v1');
   assert.equal(health.triageCompletedQueryCallbackGuardProtocol,'completed-query-callback-v1');
@@ -74,3 +80,51 @@ try {
   assert.equal(outbound,0);
   console.log('PASS: exact production module, deployment identity, config/secret boundaries, workerd health, history guard, admin auth and Graph validation; zero external calls.');
 } finally {await mf.dispose();}
+
+// Run the actual maintenance and webhook handlers with SQLite storage.
+// Intercept every outbound request, including the synthetic Graph token request.
+const requests = [];
+const inboxRuntime = new Miniflare({
+  modules:true, scriptPath:fileURLToPath(new URL('./src/index.js',import.meta.url)),
+  compatibilityDate:'2026-07-01',
+  bindings:{...config.vars, GRAPH_CLIENT_ID:'synthetic', GRAPH_CLIENT_SECRET:'synthetic',
+    GRAPH_TENANT_ID:'synthetic', GRAPH_WEBHOOK_CLIENT_STATE:'synthetic-client-state',
+    GRAPH_SUPPORT_MAILBOX_UPN:'desk@example.invalid', GRAPH_TASKGROUP_MAILBOX_UPN:'other@example.invalid',
+    GRAPH_API_BASE_URL:'https://graph.example.invalid/v1.0'},
+  durableObjects:{TRIAGE_COORDINATOR:{className:'TriageCoordinator',useSQLite:true}},
+  outboundService:async request=>{
+    const url=new URL(request.url);
+    requests.push(request.method+' '+url.hostname);
+    if (url.hostname==='login.microsoftonline.com') return Response.json({access_token:'local-only'});
+    if (url.hostname!=='graph.example.invalid') return new Response(null,{status:500});
+    if (url.pathname.endsWith('/subscriptions')) {
+      const data=await request.json();
+      return Response.json({id:data.resource.includes('other%40')?'second-local':'first-local',
+        resource:data.resource,expirationDateTime:data.expirationDateTime});
+    }
+    return Response.json({value:[]});
+  }
+});
+try {
+  const ns=await inboxRuntime.getDurableObjectNamespace('TRIAGE_COORDINATOR');
+  const stub=ns.get(ns.idFromName('supportdesk-global'));
+  const maintenance=await (await stub.fetch('https://coordinator.internal/internal/maintenance',{method:'POST'})).json();
+  assert.equal(maintenance.subscription.status,'updated');
+  assert.equal(maintenance.sweep.status,'updated');
+  assert.equal(maintenance.processed.status,'idle');
+  assert.deepEqual(requests,['POST login.microsoftonline.com','POST graph.example.invalid',
+    'POST graph.example.invalid','GET graph.example.invalid','GET graph.example.invalid']);
+  const webhook=()=>inboxRuntime.dispatchFetch('https://local/graph/notifications',{method:'POST',
+    headers:{'content-type':'application/json'},body:JSON.stringify({value:[{
+      subscriptionId:'second-local',clientState:'synthetic-client-state',
+      changeType:'created',resourceData:{id:'local-message-only'}}]})});
+  assert.equal((await (await webhook()).json()).accepted,1);
+  assert.equal((await (await webhook()).json()).duplicates,1);
+  const {coordinator}=await (await inboxRuntime.dispatchFetch('https://local/health')).json();
+  assert(coordinator.mailboxes.primary.lastSweepAt && coordinator.mailboxes.secondary.lastSweepAt);
+  assert(coordinator.mailboxes.secondary.lastCreatedWebhookAt);
+  assert.equal(coordinator.mailboxes.primary.lastCreatedWebhookAt,null);
+  assert(!/example\.invalid|second-local|first-local|local-message-only|synthetic-client-state/.test(JSON.stringify(coordinator)));
+  assert.equal(requests.length,5);
+  console.log('PASS: two Inbox subscriptions and sweeps, secondary webhook, redelivery and safe status in workerd.');
+} finally {await inboxRuntime.dispose();}

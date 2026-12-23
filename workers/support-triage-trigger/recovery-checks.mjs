@@ -663,6 +663,7 @@ function fixture(status, age = 120000, configOverrides = {}) {
   let agentStatus=status;
   const scope = {mode:'new-email-tickets', source:'EMAIL', createdFrom:new Date(now-60000).toISOString(), createdTo:new Date(now).toISOString()};
   let state = {...createInitialState(), pending:true, pendingReason:'new_message',
+    subscription:{id:'synthetic-primary',expirationDateTime:'2026-09-28T06:45:00Z'},
     pendingTriggerId:'email-triage:9001', pendingTriggerScope:scope,
     pendingNotificationWindowStartedAt:now-60000, pendingNotificationWindowEndedAt:now,
     pendingNotificationLookbackMs:60000, executionPhase:'awaiting_result', dispatchAttempt:1,
@@ -1788,7 +1789,7 @@ test('100 terminal-failure and duplicate-notification scenarios preserve later d
     const arrivals=Date.parse(f.scope.createdTo)+120000+i*173;
     for(let n=0;n<5;n++) {
       f.setNow(new Date(arrivals+n*137).toISOString());
-      const notification={value:[{clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:`synthetic-${i}-${n}`}}]};
+      const notification={value:[{subscriptionId:'synthetic-primary',clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:`synthetic-${i}-${n}`}}]};
       await f.engine.accept(notification);
       await f.engine.accept(notification); // Graph redelivery must not create extra work.
     }
@@ -1834,7 +1835,7 @@ test('legacy attention-only queue marker migrates away and a new email dispatche
   const fence={reason:'new_message',notificationWindowStartedAt:oldStart,notificationWindowEndedAt:oldEnd,
     notificationLookbackMs:0,lastNotificationAt:oldEnd,debounceWindowStartedAt:null,unavailableRetryCount:0,
     lifecycleRecoveryRequested:false,lastLifecycleEvent:null};
-  f.seed({...createInitialState(),attentionBlockedWindow:fence,needsAttentionScope:failedScope,
+  f.seed({...createInitialState(),subscription:f.state.subscription,attentionBlockedWindow:fence,needsAttentionScope:failedScope,
     needsAttentionScopes:[failedScope],needsAttentionAt:Date.parse('2026-09-26T22:16:35.897Z'),
     queuedPending:true,queuedBlockedByAttention:true,queuedReason:'new_message',queuedDueAt:Date.parse('2026-09-26T22:16:28.232Z')});
   const migrated=structuredClone(f.state);
@@ -1843,7 +1844,7 @@ test('legacy attention-only queue marker migrates away and a new email dispatche
   assert.equal(migrated.queuedPending,false);
   assert.equal(migrated.queuedBlockedByAttention,false);
   f.setNow('2026-09-27T06:30:00Z');
-  await f.engine.accept({value:[{clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'mail-after-attention-fence'}}]});
+  await f.engine.accept({value:[{subscriptionId:'synthetic-primary',clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'mail-after-attention-fence'}}]});
   assert.equal(f.state.queuedPending,false,'empty legacy queue sentinel is cleared');
   assert.equal(f.state.queuedDueAt,null);
   assert(f.state.attentionBlockedWindow,'the old failed window remains durably fenced');
@@ -1858,11 +1859,11 @@ test('an unavailable-trigger retry window does not freeze a disjoint new notific
   const f=fixture('completed',120000,{graphWebhookClientState:'synthetic-graph-state'});
   f.setNow('2026-09-24T09:32:16.410Z');
   const retryAt=Date.parse('2026-09-24T10:00:00Z');
-  f.seed({...createInitialState(),unavailableRetryWindow:{scope:failedScope,
+  f.seed({...createInitialState(),subscription:f.state.subscription,unavailableRetryWindow:{scope:failedScope,
     notificationWindowStartedAt:Date.parse(failedScope.createdFrom),notificationWindowEndedAt:Date.parse(failedScope.createdTo),
     notificationLookbackMs:60000,lastNotificationAt:Date.parse(failedScope.createdTo),debounceWindowStartedAt:null,
     retryCount:2,dueAt:retryAt}});
-  await f.engine.accept({value:[{clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-after-unavailable'}}]});
+  await f.engine.accept({value:[{subscriptionId:'synthetic-primary',clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-after-unavailable'}}]});
   assert.equal(f.state.pending,true);
   assert.equal(f.state.queuedPending,false);
   f.advance();
@@ -1892,7 +1893,7 @@ test('retry_wait yields its exact retry to fresh disjoint work, then keeps the r
     failureDiagnostics:[{stage:'evidence_recovery',errorCode:'read_failed',message:'Synthetic no-write failure'}]};
   assert.equal((await f.engine.reportResult({triggerId:f.state.pendingTriggerId,attempt:1,status:'terminal_failure',metadata:callback})).status,'retry_scheduled');
   f.setNow('2026-09-24T06:02:00Z');
-  await f.engine.accept({value:[{clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-during-retry-wait'}}]});
+  await f.engine.accept({value:[{subscriptionId:'synthetic-primary',clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-during-retry-wait'}}]});
   assert.equal(f.state.pending,true);
   assert.equal(f.state.executionPhase,'pending_dispatch');
   assert.deepEqual(f.state.reconciliationHold.scope,f.scope,'the original retry keeps its exact scope');
@@ -1910,7 +1911,7 @@ test('retry_wait with an active Agent run waits for drain, then releases fresh w
     failureDiagnostics:[{stage:'evidence_recovery',errorCode:'read_failed',message:'Synthetic no-write failure'}]};
   assert.equal((await f.engine.reportResult({triggerId:f.state.pendingTriggerId,attempt:1,status:'terminal_failure',metadata:callback})).status,'retry_scheduled');
   f.setNow('2026-09-24T06:02:00Z');
-  await f.engine.accept({value:[{clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-during-active-retry-run'}}]});
+  await f.engine.accept({value:[{subscriptionId:'synthetic-primary',clientState:'synthetic-graph-state',changeType:'created',resourceData:{id:'fresh-during-active-retry-run'}}]});
   f.setNow(new Date(f.state.queuedDueAt).toISOString());
   assert.equal((await f.engine.processAlarm()).status,'awaiting_result');
   assert.equal(f.calls.length,0,'one-active-run rule is preserved');
