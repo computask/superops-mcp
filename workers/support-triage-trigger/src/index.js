@@ -2080,6 +2080,7 @@ __name(isExplicitChannelUnavailableResponse, "isExplicitChannelUnavailableRespon
 function buildAgentInput(triggerId, scope, attempt = 1, resultCallbackEnabled = false, captureEnabled = true, reassessment) {
   const preparationInstructions = [
     "",
+    "Before read-only preparation, check every assigned ticket, including an existing TaskGroup assignment. Set actions[i].expectedClient to the exact client string from that same immutable ticket's frozen evidence, preserving case and spaces. Omit expectedClientHash and both target client fields. Only an explicit client:null permits fallback. Missing or conflicting evidence blocks the ticket. If the tool reports expected_client_missing, only the existing single construction correction may fill an omitted name from complete original evidence. Never replace a supplied value, refresh a timestamp, or correct a mismatch. Preserve any preparationIssue code as a diagnostic only.",
     ...(reassessment ? [
       `FRESH PRE-WRITE REASSESSMENT ${reassessment.generation} of at most 2: the previous Agent failed after preparation and the server fenced it before any write intent, write check or durable operation. This is a new assessment, not approval to replay its old plan.`,
       "Keep the original bounded query and frozen candidate identities. The MCP reuses that candidate query and starts a separate fresh evidence checkpoint. Recover current ticket state and private notes again before preparing anything. If staff changed a ticket's updatedTime or status, preserve their work and report a protected stale/skip outcome; never refresh the old expectations to force an apply. Skip an already present canonical TRIAGE SUMMARY. Rebuild a fresh prepared plan only for unchanged, verified eligible tickets and pass it through the normal action review, stale checks, note dedupe and final verification. Never replay a prior mutation, bypass a denial or widen the candidate set. Report the result or the original durable operation handoff normally."
@@ -4354,6 +4355,63 @@ async function queueDecision(config, scope, delayed) {
   }
   return {status:"match"};
 }
+const CLIENT_PREPARATION_ISSUES = new Set(["expected_client_missing", "expected_client_mismatch",
+  "assigned_client_incomplete", "client_data_unavailable"]);
+function observedClientIssue(lease) {
+  const observation = lease?.preparationObservation;
+  if (observation?.state !== "unavailable" || !CLIENT_PREPARATION_ISSUES.has(observation.clientIssue) ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(observation.invocationId ?? "") ||
+      lease.queryCompleted !== true || !Array.isArray(lease.queryTicketNumbers) || lease.queryTicketNumbers.length !== 1 ||
+      !Array.isArray(observation.ticketNumbers) || observation.ticketNumbers.length !== 1 ||
+      observation.ticketNumbers[0] !== lease.queryTicketNumbers[0]) return;
+  return observation.clientIssue;
+}
+function clientFailureDetails(state, report) {
+  const lease = state.runWriteLeases.find(l => l.triggerId === report.triggerId && l.attempt === report.attempt);
+  const code = observedClientIssue(lease);
+  const m = report.metadata;
+  if (!code || report.status !== "terminal_failure" || m?.failureStage !== "triage_apply" ||
+      m.ticketsConsidered !== 1 || m.ticketsCompleted !== 0 || m.ticketOutcomes?.length !== 1 ||
+      m.ticketOutcomes[0].ticketNumber !== lease.queryTicketNumbers[0] ||
+      m.ticketOutcomes[0].outcome !== "not_attempted" || m.ticketOutcomes[0].reasonCode !== "validation" ||
+      m.mcpExecution?.toolName !== "superops_tickets_prepare_triage_plan" ||
+      m.mcpExecution.invocationId !== lease.preparationObservation.invocationId) return [];
+  return [{stage:"preparationValidation", errorCode:code, itemKey:lease.queryTicketNumbers[0]}];
+}
+// A failed preparation still gets its normal reassessment. If that Agent
+// reports zero, the subsequent ingestion recheck can use a complete list.
+// This path cannot skip a nonempty window, even with a pre-existing note.
+function emptyAfterClientRecheck(state, scope, triggerId) {
+  const last = state.lastResultReport;
+  if (!state.emptyTargetedRecoveryPending || state.retryCount !== 2 || state.dispatchAttempt !== 2 ||
+      state.pendingTicketOutcomes?.length || last?.triggerId !== triggerId || last.attempt !== 2 ||
+      !isEmptyTargetedQueryCompletion(last) || observedTriageDenial(last) || last.metadata.operationId ||
+      last.metadata.operationStatus || last.metadata.resultReference ||
+      (last.metadata.mcpExecution !== undefined && last.metadata.mcpExecution?.toolName !== "superops_tickets_query") ||
+      last.metadata.failureDiagnostics?.length || last.metadata.mcpExecution?.failureDiagnostics?.length) return false;
+  const leases = state.runWriteLeases.filter(l => l.triggerId === triggerId);
+  const [first, second] = leases;
+  if (leases.length !== 2 || first.attempt !== 1 || second.attempt !== 2 ||
+      !observedClientIssue(first) || second.preparationObservation || second.nonReadWorkObserved ||
+      second.queryCompleted !== true || !Array.isArray(second.queryTicketNumbers) ||
+      second.queryTicketNumbers.some(id=>id !== first.queryTicketNumbers[0]) ||
+      first.scope?.createdFrom !== second.scope?.createdFrom || first.scope?.createdTo !== second.scope?.createdTo ||
+      !leases.every(l => l.startGuardProtocol === RUN_START_PROTOCOL && Number.isFinite(l.mcpWorkStartedAt) &&
+        l.assessmentTrackingProtocol === PREWRITE_REASSESSMENT_PROTOCOL && l.assessmentOnly === true &&
+        l.scope?.mode === "new-email-tickets" && l.scope.source === "EMAIL" && finiteScopeBounds(l.scope) &&
+        Date.parse(l.scope.createdFrom) >= Date.parse(scope.createdFrom) && Date.parse(l.scope.createdTo) <= Date.parse(scope.createdTo) &&
+        l.scope.targetTicketNumbers === undefined && l.scope.replayOfEventId === undefined &&
+        !l.pendingRead && !l.intentUnsettled && !l.operationReference && !l.applyIntentObserved && !l.writeCheckObserved &&
+        (l.operationReferences === undefined || Array.isArray(l.operationReferences) && !l.operationReferences.length) &&
+        !l.authorizedItems.length && !l.rejectedCallbackUnsafe)) return false;
+  const failed = state.dispatchHistory.find(e=>e.batchSequence === batchSequenceFromTriggerId(triggerId) &&
+    e.event === "result_callback_received" && e.attempt === 1 && e.resultStatus === "terminal_failure");
+  return failed?.mcpExecution?.toolName === "superops_tickets_prepare_triage_plan" &&
+    failed.mcpExecution.invocationId === first.preparationObservation.invocationId &&
+    failed.ticketOutcomes?.length === 1 && failed.ticketOutcomes[0].ticketNumber === first.queryTicketNumbers[0] &&
+    failed.ticketOutcomes[0].outcome === "not_attempted" && failed.ticketOutcomes[0].reasonCode === "validation" &&
+    failed.failureDiagnostics?.some(d => d.stage === "preparationValidation" && d.errorCode === observedClientIssue(first));
+}
 async function checkBeforeDispatch(engine, state, now) {
   const {config, store} = engine.deps;
   const scope = state.pendingTriggerScope, triggerId = state.pendingTriggerId;
@@ -4367,8 +4425,9 @@ async function checkBeforeDispatch(engine, state, now) {
     state.pendingDispatchWaitReason !== "unavailable_retry" && !state.pendingTicketOutcomes?.length;
   const repeat = previous && previous.attempt === state.dispatchAttempt &&
     eligibleEmptyQueryRefresh(state, config, previous, state.dispatchAttempt + 1);
-  if (!fresh && !repeat) return;
-  const delayed = !!repeat || state.queueCheckOnly;
+  const afterClient = !fresh && !repeat && emptyAfterClientRecheck(state, scope, triggerId);
+  if (!fresh && !repeat && !afterClient) return;
+  const delayed = !!repeat || state.queueCheckOnly || afterClient;
   // Only an as-yet undispatched check may use the late-ingestion grace.
   // Never claim future mail while it waits, or grow into an intervening
   // notification, an active hold, or a previous failure.
@@ -4385,7 +4444,7 @@ async function checkBeforeDispatch(engine, state, now) {
   // means we take the original Agent path for a new notification.
   if (!delayed && heldRetries(state).length >= MAX_RECONCILIATION_HOLDS) return;
   const start = engine.now();
-  const decision = await queueDecision(config, scope, delayed);
+  const decision = await queueDecision(config, scope, delayed && !afterClient);
   const checkedAt = engine.now();
   const details = {durationMs: Math.max(0, checkedAt - start), attempt: state.dispatchAttempt + 1};
   if (decision.status === "throttled") {
@@ -5362,7 +5421,7 @@ var CoordinatorEngine = class {
     };
     recordDispatchHistory(state, now, {
       event: "result_callback_received",
-      ...resultHistoryDetails(effectiveReport),
+      ...resultHistoryDetails(effectiveReport, clientFailureDetails(state, effectiveReport)),
       ...agentResultTiming
     }, state.pendingTriggerScope);
     const staleBroadScope = this.deps.config.scopeMode === "new-email-tickets" && state.pendingTriggerScope?.mode === "full-new-calls";
@@ -7959,10 +8018,12 @@ var TriageCoordinator = class {
     if (request.method === "POST" && path === "/internal/run-preparation/observe") {
       let body;
       try { body = await request.json(); } catch { return json({error:"invalid_payload"},400); }
-      if (!isRecord(body) || !keysAreBounded(body,["triggerId","attempt","invocationId","state","ticketNumbers"]) ||
+      if (!isRecord(body) || !keysAreBounded(body,["triggerId","attempt","invocationId","state","ticketNumbers","clientIssue"]) ||
           !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(body.invocationId ?? "") ||
           !["validation_failed","ready","unavailable"].includes(body.state) || !Array.isArray(body.ticketNumbers) ||
           body.ticketNumbers.length<1 || body.ticketNumbers.length>50 ||
+          (body.clientIssue !== undefined && (body.state !== "unavailable" || body.ticketNumbers.length !== 1 ||
+            !CLIENT_PREPARATION_ISSUES.has(body.clientIssue))) ||
           !body.ticketNumbers.every(id=>typeof id==="string" && /^\d{1,24}$/.test(id)) ||
           new Set(body.ticketNumbers).size!==body.ticketNumbers.length) return json({error:"invalid_payload"},400);
       const state = normalizeState(await store.load()), now = Date.now();
@@ -7973,10 +8034,12 @@ var TriageCoordinator = class {
           !Array.isArray(lease.queryTicketNumbers) || body.ticketNumbers.some(id=>!lease.queryTicketNumbers.includes(id)) ||
           lease.preparationObservation?.invocationId!==body.invocationId) return json({error:"preparation_correlation_mismatch"},409);
       const previous = lease.preparationObservation;
-      if (previous.state!=="in_progress" && (previous.state!==body.state || JSON.stringify(previous.ticketNumbers)!==JSON.stringify(body.ticketNumbers))) {
+      if (previous.state!=="in_progress" && (previous.state!==body.state || previous.clientIssue!==body.clientIssue ||
+          JSON.stringify(previous.ticketNumbers)!==JSON.stringify(body.ticketNumbers))) {
         return json({error:"preparation_observation_conflict"},409);
       }
-      lease.preparationObservation = {invocationId:body.invocationId,state:body.state,ticketNumbers:body.ticketNumbers};
+      lease.preparationObservation = {invocationId:body.invocationId,state:body.state,ticketNumbers:body.ticketNumbers,
+        ...(body.clientIssue ? {clientIssue:body.clientIssue} : {})};
       await store.save(state);
       return json({observed:true});
     }

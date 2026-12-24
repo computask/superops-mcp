@@ -7,7 +7,7 @@ const require=createRequire(import.meta.url);
 const wranglerRequire=createRequire(require.resolve('wrangler/package.json'));
 const {Miniflare}=wranglerRequire('miniflare');
 const code=readFileSync(new URL('./src/index.js',import.meta.url));
-assert.equal(createHash('sha256').update(code).digest('hex'),'113e476370460bf67471a0c2be49fa12b2da6b268835d5d1f50635c02dba84a8','Reviewed production module must match the provenance record');
+assert.equal(createHash('sha256').update(code).digest('hex'),'fe6d87d3e6bb601f82c9b00924a8c9098f4444a6b7078f1d03d65be2c391f829','Reviewed production module must match the provenance record');
 const config=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 assert.equal(config.name,'support-triage-trigger');
 assert.equal(config.no_bundle,true);

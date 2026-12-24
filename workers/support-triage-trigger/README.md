@@ -1,5 +1,28 @@
 # Email triage trigger — Git deployment
 
+## 24 December 2026 · Client checks during preparation
+
+The previous module at 7d45ced had SHA-256
+113e476370460bf67471a0c2be49fa12b2da6b268835d5d1f50635c02dba84a8.
+The current digest is recorded below and checked in verify.mjs. The agent input
+now spells out the exact frozen client name requirement for assigned tickets.
+An omitted expectedClient can use the existing single correction allowance
+only from the original evidence. Supplied values and timestamps stay frozen.
+
+The private preparation observer accepts one of four fixed client issue codes
+for an unavailable single-ticket preparation. No client value is accepted.
+An issue stays tied to the ticket, invocation and attempt. A replacement
+preparation invalidates the previous observation. No diagnostic grants a write.
+
+The first validation retry is unchanged. If the agent then reports an empty
+search, the existing delayed follow-up can use the private list in one further
+case. Both attempts must be guarded assessments of the same original window.
+The server must have observed a blocked client check and a matching first
+callback with no write attempted. An empty complete queue in the delayed
+window ends the search while keeping the original ticket failure visible.
+Even one matching email goes to the ordinary agent. A pending read, an
+unknown guard, a write or an intent rules out this shortcut.
+
 ## 24 December 2026 · Queue checks and retained retries
 
 The reviewed production module at e24350f had SHA-256
@@ -19,8 +42,9 @@ On a repeat, up to two private markers may rule out already triaged work.
 An incomplete or unavailable response falls back to the Agent. An explicit
 throttle delays the search and preserves the original batch. The service
 cannot supply evidence or authorize a plan. Named replays, pending reads,
-nonempty frozen candidates and ambiguous work never qualify for suppression.
-Only a proven empty Agent snapshot can use this check for an Agent retry.
+pending writes and ambiguous work never qualify for suppression. The usual retry
+path requires a proven empty Agent snapshot. The additional client case above
+checks for an empty window only after the normal retry has finished.
 The Agent input clarifies reporter field names and indices without weakening
 validation. A successful check has no Agent run or result callback.
 
@@ -249,7 +273,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-113e476370460bf67471a0c2be49fa12b2da6b268835d5d1f50635c02dba84a8.
+fe6d87d3e6bb601f82c9b00924a8c9098f4444a6b7078f1d03d65be2c391f829.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

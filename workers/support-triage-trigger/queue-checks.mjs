@@ -5,7 +5,7 @@ import test from 'node:test';
 const source=readFileSync(new URL('./src/index.js',import.meta.url),'utf8');
 const exposed='CoordinatorEngine,createInitialState,loadConfig,reviewQueue,publicQueueReview,readQueueService,normalizeState,'+
   'retainRetry,heldRetries,queuedOverlapsReconciliationHold,scopeOverlapsAttention,parkRetryForDisjointQueue,'+
-  'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport';
+  'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport,buildAgentInput';
 const mod=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {'+exposed+'};').toString('base64'));
 const {vars}=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 const start=Date.parse('2026-01-15T06:00:00Z');
@@ -193,6 +193,104 @@ test('a real zero-candidate query may use a cheap recheck, never pending or unsa
       assert.equal(f.state.pending,false);
       assert.equal(f.state.runWriteLeases.length,1);
     }
+  }
+});
+const preparationId='00000000-0000-4000-8000-000000000123';
+async function afterClientFailure(options={}){
+  const f=fixture();
+  f.replies.push([row()]);
+  await f.accept('client-preparation');
+  assert.equal((await f.wake()).status,'accepted');
+  const first=f.state.runWriteLeases[0],triggerId=first.triggerId;
+  const input=mod.buildAgentInput(triggerId,first.scope,1,true,true);
+  assert.match(input,/actions\[i\]\.expectedClient to the exact client string/);
+  assert.match(input,/Never replace a supplied value/);
+  Object.assign(first,{startGuardProtocol:'triage-run-start-v1',mcpWorkStartedAt:f.now,queryCompleted:true,
+    queryTicketNumbers:['101'],queryInvocationId:'00000000-0000-4000-8000-000000000111',
+    nonReadWorkObserved:true,preparationObservation:{state:'unavailable',ticketNumbers:['101'],
+      invocationId:preparationId,clientIssue:'expected_client_missing',...options.observation}});
+  f.at(start+90000);
+  const failed=await f.engine.reportResult({triggerId,attempt:1,status:'terminal_failure',metadata:{
+    failureStage:'triage_apply',ticketsConsidered:1,ticketsCompleted:0,ticketsDeferred:1,
+    ticketOutcomes:[{ticketNumber:'101',outcome:'not_attempted',stage:'triage_apply',reasonCode:'validation'}],
+    failureDiagnostics:[{stage:'triage_apply',errorType:'validation',errorCode:'plan_validation_failed'}],
+    mcpExecution:{toolName:'superops_tickets_prepare_triage_plan',invocationId:preparationId}}});
+  assert.equal(failed.status,'retry_scheduled');
+  assert.equal((await f.wake(failed.nextAt)).status,'accepted','never suppress the first reassessment');
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.paths,['/queue']);
+  const retry=f.state.runWriteLeases[1];
+  Object.assign(retry,{startGuardProtocol:'triage-run-start-v1',mcpWorkStartedAt:f.now});
+  f.at(f.now+35000);
+  const next=await f.engine.reportResult({triggerId,attempt:2,...empty,
+    metadata:{...empty.metadata,ticketOutcomes:[],...(options.queryTelemetry?{mcpExecution:{toolName:'superops_tickets_query'}}:{})}});
+  assert.equal(next.status,'retry_scheduled');
+  return {f,next};
+}
+test('a blocked client check and an empty reassessment keep the failure visible without a third empty Agent',async()=>{
+  const {f,next}=await afterClientFailure();
+  f.replies.push([]);
+  await f.wake(next.nextAt);
+  assert.deepEqual(f.paths,['/queue','/queue']);
+  assert.equal(f.calls.length,2);
+  assert.equal(f.state.pending,false);
+  const logs=f.state.dispatchHistory;
+  const failure=logs.find(r=>r.event==='result_callback_received'&&r.attempt===1);
+  assert.equal(failure.resultStatus,'terminal_failure');
+  assert.equal(failure.ticketsCompleted,0);
+  assert(failure.failureDiagnostics.some(d=>d.errorCode==='expected_client_missing'&&d.itemKey==='101'));
+  assert.equal(logs.filter(e=>e.event==='queue_check_empty').length,1);
+  assert.equal(logs.filter(e=>e.event==='batch_completed').length,0);
+});
+test('late or returning mail and an unavailable list retain the normal Agent retry',async()=>{
+  for(const reply of [[row()],[row(2,start+50000)],new Error('unavailable')]){
+    const {f,next}=await afterClientFailure({queryTelemetry:true});
+    f.replies.push(reply);
+    assert.equal((await f.wake(next.nextAt)).status,'accepted');
+    assert.equal(f.calls.length,3);
+    assert.deepEqual(f.paths,['/queue','/queue']);
+  }
+});
+test('a superseded, incomplete or unrelated observation cannot settle a retry',async()=>{
+  for(const observation of [{clientIssue:undefined},{clientIssue:'not_valid'},{state:'ready'},
+    {ticketNumbers:['102']},{invocationId:'00000000-0000-4000-8000-000000000999'}]){
+    const {f,next}=await afterClientFailure({observation});
+    f.replies.push([]);
+    await f.wake(next.nextAt);
+    assert.deepEqual(f.paths,['/queue']);
+    assert.equal(f.calls.length,3);
+    const failure=f.state.dispatchHistory.find(r=>r.event==='result_callback_received'&&r.attempt===1);
+    assert(!failure.failureDiagnostics.some(d=>d.errorCode==='expected_client_missing'));
+  }
+});
+test('an intent, write or unknown assessment never uses the client recheck shortcut',async()=>{
+  for(const patch of [{applyIntentObserved:true},{intentUnsettled:true},{writeCheckObserved:true},
+    {rejectedCallbackUnsafe:true},{assessmentOnly:false},{authorizedItems:['101']},{startGuardProtocol:undefined},
+    {assessmentTrackingProtocol:undefined},{operationReferences:[{operationId:'earlier'}]}]){
+    const {f,next}=await afterClientFailure();
+    Object.assign(f.state.runWriteLeases[0],patch);
+    f.replies.push([]);
+    await f.wake(next.nextAt);
+    assert.deepEqual(f.paths,['/queue']);
+    assert.equal(f.calls.length,3);
+  }
+});
+test('an unexplained list, a pending read or another tool never counts as an empty client recheck',async()=>{
+  for(const patch of ['pending','outside','other','intent','conflict','foreign','unknown','diagnostic']){
+    const {f,next}=await afterClientFailure();
+    const lease=f.state.runWriteLeases[1],last=f.state.lastResultReport.metadata;
+    if(patch==='pending')lease.pendingRead={state:'running',deadlineAt:iso(start+900000),nextEligibleAt:iso(start+400000)};
+    if(patch==='outside')lease.scope.createdFrom=iso(start-900000);
+    if(patch==='other')last.mcpExecution={toolName:'superops_tickets_triage_evidence_recover'};
+    if(patch==='intent')lease.intentUnsettled=true;
+    if(patch==='conflict')lease.queryTicketNumbers=['102'];
+    if(patch==='foreign')f.state.dispatchHistory.find(e=>e.event==='result_callback_received').mcpExecution.invocationId='other';
+    if(patch==='unknown')lease.queryCompleted=undefined;
+    if(patch==='diagnostic')last.failureDiagnostics=[{errorCode:'upstream_unavailable'}];
+    f.replies.push([]);
+    await f.wake(next.nextAt);
+    assert.deepEqual(f.paths,['/queue'],patch);
+    assert(!f.state.dispatchHistory.some(e=>e.event==='queue_check_empty'),patch);
   }
 });
 function hold(n=1,delay=60000){

@@ -180,6 +180,17 @@ test('preparation observation lifecycle invalidates older failures and rejects l
   assert.equal((await finish({invocationId:newer,state:'ready'})).status,200);
   assert.equal((await finish({invocationId:newer})).status,409,'one invocation cannot report conflicting final states');
   assert.equal(storage.value.runWriteLeases[0].preparationObservation.state,'ready');
+  const latest='00000000-0000-4000-8000-000000000113';
+  assert.equal((await request('run-work/start',{preparationInvocationId:latest})).status,200);
+  const issue={invocationId:latest,state:'unavailable',clientIssue:'expected_client_missing'};
+  assert.equal((await finish({...issue,clientIssue:'private text'})).status,400);
+  assert.equal((await finish({...issue,state:'ready'})).status,400);
+  assert.equal((await finish({...issue,ticketNumbers:['90101','90102']})).status,400);
+  assert.equal((await finish(issue)).status,200);
+  assert.equal((await finish(issue)).status,200);
+  assert.equal((await finish({...issue,clientIssue:'assigned_client_incomplete'})).status,409);
+  assert.equal(storage.value.runWriteLeases[0].preparationObservation.clientIssue,'expected_client_missing');
+  assert.equal(storage.value.runWriteLeases[0].preparationObservation.state,'unavailable');
   assert.equal(storage.value.dispatchAttempt,1);assert.equal(storage.value.retryCount,0);
 });
 
