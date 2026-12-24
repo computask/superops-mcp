@@ -124,6 +124,60 @@ describe("operation store", () => {
     vi.useRealTimers();
   });
 
+  it("reopens a disconnected legacy GET once and retains its real result and owner", async () => {
+    const value = record();
+    const opened: unknown[] = [];
+    const namespace = {
+      idFromName: (name: string) => name,
+      get: (id: unknown) => {
+        opened.push(id);
+        const n = opened.length;
+        return { fetch: async (request: Request) => {
+          expect(request.method).toBe("GET");
+          expect(new URL(request.url).pathname).toBe("/operations/op-1");
+          if (n === 1) return new Response(null, {status: 404});
+          if (n === 2) throw new Error("connection dropped");
+          return Response.json(value);
+        }};
+      },
+    };
+    await runWithExecutionConfig({}, () => runWithExecutionContext("store-test", () =>
+      runWithOperationStore({SUPEROPS_OPERATION_LEDGER: namespace}, async () => {
+        expect(await getOperationStore().get("op-1", value.ownerHash)).toEqual(value);
+        expect(getExecutionState()?.subrequests).toBe(3);
+        expect(opened).toEqual(["owner:" + value.ownerHash, "op-1", "op-1"]);
+        expect(await getOperationStore().get("op-1", stableHash("other"))).toBeUndefined();
+      })));
+  });
+
+  it.each([
+    [new Error("disconnected"), 2],
+    [Object.assign(new Error("busy"), {overloaded: true}), 1],
+    [Object.assign(new Error("failed"), {retryable: false}), 1],
+    [new Error("permission denied"), 1],
+  ] as const)("fails closed after bounded GET handling of %s", async (error, expected) => {
+    const fetch = vi.fn(async () => { throw error; });
+    const namespace = {idFromName: (n: string) => n, get: () => ({fetch})};
+    await runWithOperationStore({SUPEROPS_OPERATION_LEDGER: namespace}, async () => {
+      const store = getOperationStore();
+      await expect(store.get("op-1", record().ownerHash)).rejects.toThrow(error);
+      expect(fetch).toHaveBeenCalledTimes(expected);
+      fetch.mockClear();
+      await expect(store.put(record())).rejects.toThrow(error);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("does not spend the execution reserve on a disconnected lookup", async () => {
+    const fetch = vi.fn(async () => { throw new Error("disconnected"); });
+    const namespace = {idFromName: (n: string) => n, get: () => ({fetch})};
+    await runWithExecutionConfig({SUPEROPS_EXECUTION_SUBREQUEST_BUDGET:"10", SUPEROPS_EXECUTION_SUBREQUEST_SAFETY_MARGIN:"8"},
+      () => runWithExecutionContext("store-test", () => runWithOperationStore({SUPEROPS_OPERATION_LEDGER: namespace}, async () => {
+        await expect(getOperationStore().get("op-1")).rejects.toThrow("disconnected");
+        expect(fetch).toHaveBeenCalledTimes(1);
+      })));
+  });
+
   it("persists and lists operation records in the local store", async () => {
     await runWithOperationStore({}, async () => {
       const store = getOperationStore();

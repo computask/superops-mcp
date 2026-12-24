@@ -1,0 +1,107 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { queueMarker, queueRows, readTriageQueue } from "./triage-queue-reader.js";
+import worker, { TriageQueueReader, type Env } from "./worker.js";
+
+const env: Env = {
+  AUTH_MODE: "env", SUPEROPS_SUBDOMAIN: "synthetic", MCP_ENABLED: "true",
+  DISPATCHER_TOKEN: "test-dispatcher", SUPEROPS_REGION: "us",
+};
+const call = (path = "/queue") => new Request("https://triage.internal" + path);
+const info = { page: 1, pageSize: 100, totalCount: 1, hasMore: false };
+const row = { ticketId: "9876543210123456789", displayId: "12345", source: "EMAIL", status: "New Calls",
+  createdTime: "2026-01-01T07:05:02.321", updatedTime: "2026-01-01T07:05:02.322Z" };
+const result = { tickets: [row], listInfo: info };
+afterEach(() => { vi.unstubAllGlobals(); });
+
+describe("private queue reader", () => {
+  it("checks the precise server-side status and projects minimal email metadata", async () => {
+    const submit = vi.fn(async () => Response.json({data: {getTicketList: {
+      tickets: [{...row, subject: "excluded"}, {...row, source: "INTEGRATION", ticketId: "18", displayId: 18}],
+      listInfo: {...info, totalCount: 2},
+    }}}));
+    vi.stubGlobal("fetch", submit);
+    const response = await new TriageQueueReader({}, env).fetch(call());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(await response.json()).toEqual({status: "complete", rows: [{
+      id: row.ticketId, number: row.displayId, created: Date.parse(row.createdTime + "Z"), updated: Date.parse(row.updatedTime),
+    }]});
+    expect(submit).toHaveBeenCalledTimes(1);
+    const [url, init] = submit.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://superops-api-dispatcher.taskgroup.co.uk/graphql");
+    const {query, variables} = JSON.parse(String(init.body));
+    expect(query).toMatch(/^query getTicketList/);
+    expect(query).not.toMatch(/subject|description|content|requester|mutation|attachments/);
+    expect(variables.input).toEqual({page: 1, pageSize: 100, sort: [{attribute: "createdTime", order: "DESC"}],
+      condition: {attribute: "status", operator: "is", value: "New Calls"}});
+  });
+
+  it("has no public route, rejects arbitrary targets and respects MCP disablement", async () => {
+    const submit = vi.fn();
+    vi.stubGlobal("fetch", submit);
+    for (const path of ["/queue", "/marker/12"]) {
+      expect((await worker.fetch(call(path), env)).ok).toBe(false);
+    }
+    for (const path of ["/", "/queue?custom=1", "/marker/0", "/marker/12/3", "/marker/foo", "/graphql"]) {
+      expect((await readTriageQueue(call(path), env)).status).toBe(404);
+    }
+    expect((await readTriageQueue(new Request(call(), {method: "POST"}), env)).ok).toBe(false);
+    for (const config of [{MCP_ENABLED: "false"}, {AUTH_MODE: "gateway"}, {DISPATCHER_TOKEN: ""}]) {
+      expect((await readTriageQueue(call(), {...env, ...config})).status).toBe(503);
+    }
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("rejects any gap, duplicate or ambiguous identity before concluding empty", () => {
+    expect(queueRows({tickets: [], listInfo: {...info, totalCount: 0}})).toEqual([]);
+    expect(queueRows({...result, tickets: [{...row, source: "POLICY"}]})).toEqual([]);
+    for (const invalid of [null, {}, {tickets: []}, {...result, tickets: []},
+      ...[{page: 2}, {pageSize: 50}, {hasMore: true}, {hasMore: undefined}, {totalCount: 2}]
+        .map(bad => ({...result, listInfo: {...info, ...bad}})),
+      ...[{status: "Resolved"}, {createdTime: null}, {createdTime: "2026-02-30T01:15:12"},
+        {ticketId: 9900000000000000000}, {source: "email"}, {source: null}, {displayId: ""}]
+        .map(bad => ({...result, tickets: [{...row,...bad}]})),
+      {tickets: [row, row],listInfo: {...info,totalCount: 2}},
+      {tickets: Array(101).fill(row), listInfo: {...info,totalCount: 101}},
+    ]) expect(queueRows(invalid)).toBeUndefined();
+  });
+
+  it("checks only private markers and never forwards note contents", async () => {
+    expect(queueMarker(null)).toBe("unknown");
+    expect(queueMarker([])).toBe("absent");
+    expect(queueMarker([{privacyType: "PUBLIC", content: "TRIAGE SUMMARY"}])).toBe("absent");
+    expect(queueMarker([{privacyType: "PRIVATE", content: "Re TRIAGE SUMMARY"}])).toBe("absent");
+    expect(queueMarker([{privacyType: "PRIVATE"}])).toBe("unknown");
+    expect(queueMarker({notes: [],listInfo:{hasMore:true}})).toBe("unknown");
+    const notes = [{privacyType: "PRIVATE", content: "<strong>TRIAGE SUMMARY</strong><br><br>Example only"}];
+    const submit = vi.fn(async () => Response.json({data:{getTicketNoteList: notes}}));
+    vi.stubGlobal("fetch", submit);
+    expect(await (await readTriageQueue(call("/marker/1234"), env)).json()).toEqual({status:"complete", marker:"present"});
+    const [, init] = submit.mock.calls[0] as unknown as [string, RequestInit];
+    const {variables, query} = JSON.parse(String(init.body));
+    expect(variables).toEqual({input: {ticketId: "1234"}});
+    expect(query).not.toMatch(/mutation|author|attachment/);
+  });
+
+  it("passes a bounded throttle delay without resubmitting the read", async () => {
+    for (const response of [new Response("", {status: 429, headers: {"Retry-After": "75"}}),
+      Response.json({errors: [{message: "rate limit exceeded", extensions: {code: "RATE_LIMIT_EXCEEDED", retryAfter: 75}}]})]) {
+      const submit = vi.fn(async () => response);
+      vi.stubGlobal("fetch", submit);
+      const result = await readTriageQueue(call(), env);
+      expect(result.status).toBe(429);
+      expect(result.headers.get("Retry-After")).toBe("75");
+      expect(submit).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("does not treat upstream errors as a complete list or expose their contents", async () => {
+    for (const response of [Response.json({data: {getTicketList: {} }}),
+      Response.json({errors: [{message: "example error"}]}), new Response("example", {status: 503})]) {
+      const submit = vi.fn(async () => response);
+      vi.stubGlobal("fetch", submit);
+      expect(await (await readTriageQueue(call(), env)).json()).toEqual({status:"unavailable"});
+      expect(submit).toHaveBeenCalledTimes(1);
+    }
+  });
+});

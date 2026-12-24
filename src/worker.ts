@@ -30,6 +30,8 @@ import {
   type OAuthProviderOptions,
 } from "@cloudflare/workers-oauth-provider";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { readTriageQueue } from "./triage-queue-reader.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { runWithCredentials } from "./client.js";
 import { runWithTriageLeaseEnvironment, triageLeaseCapability, type TriageLeaseEnvironment } from "./triage-run-lease.js";
@@ -1560,6 +1562,13 @@ function safeCatalogueSyncError(error: unknown): string {
 type ScheduledExecutionContext = {
   waitUntil(promise: Promise<unknown>): void;
 };
+
+// A private service binding only. The default HTTP handler has no queue route.
+export class TriageQueueReader extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    return captureGraphql(this.env, this.ctx as ScheduledExecutionContext, () => readTriageQueue(request, this.env));
+  }
+}
 
 export default {
   async fetch(

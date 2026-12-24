@@ -516,7 +516,7 @@ function shouldRetrySuperOpsRequest(error: unknown, isWrite: boolean): boolean {
   return error instanceof SuperOpsNetworkError;
 }
 
-function isGraphQLRateLimit(error: SuperOpsError): boolean {
+export function isGraphQLRateLimit(error: SuperOpsError): boolean {
   const code = (error.code ?? "").toLowerCase();
   const message = error.message.toLowerCase();
   const extensions = error.extensions

@@ -5,6 +5,7 @@ import {
   ExecutionCpuBudgetExceededError,
   ExecutionTimeoutBudgetExceededError,
   getExecutionState,
+  hasExecutionBudgetFor,
   recordSubrequestFinish,
   recordTypedSubrequestStart,
 } from "./execution.js";
@@ -2460,19 +2461,16 @@ class DurableObjectOperationStore implements OperationStore {
   }
 
   async get(operationId: string, ownerHash?: string): Promise<OperationLedgerRecord | undefined> {
-    let response = await operationStoreFetch(
-      "operationStore.get",
-      ownerHash ? this.stub(ownerHash) : this.legacyStub(operationId),
-      new Request(`https://operation.local/operations/${operationId}`)
-    );
+    // A disconnected object stub cannot recover. Only the two record GETs
+    // may reopen it, retaining the same key, tenant and budget.
+    const lookup = (name: string, open: () => ReturnType<typeof this.stub>) =>
+      operationStoreFetch(name, open(), new Request(`https://operation.local/operations/${operationId}`), open);
+    let response = await lookup("operationStore.get", () =>
+      ownerHash ? this.stub(ownerHash) : this.legacyStub(operationId));
     // Existing operation-derived records remain readable and continue in their
     // original instance. New records are always owner-scoped.
     if (response.status === 404 && ownerHash) {
-      response = await operationStoreFetch(
-        "operationStore.getLegacy",
-        this.legacyStub(operationId),
-        new Request(`https://operation.local/operations/${operationId}`)
-      );
+      response = await lookup("operationStore.getLegacy", () => this.legacyStub(operationId));
       if (response.ok) this.legacyOperationIds.add(operationId);
     }
     if (response.status === 404) return undefined;
@@ -2792,13 +2790,16 @@ async function operationStoreFailure(response: Response, message: string): Promi
 async function operationStoreFetch(
   operationName: string,
   stub: { fetch(request: Request): Promise<Response> },
-  request: Request
+  request: Request,
+  reopenRead?: () => { fetch(request: Request): Promise<Response> }
 ): Promise<Response> {
   let lastRateLimitError: unknown;
   for (let attempt = 1; attempt <= OPERATION_STORE_RATE_LIMIT_MAX_ATTEMPTS; attempt += 1) {
     const started = recordOperationStoreSubrequest(operationName);
+    let received = false;
     try {
       const response = await stub.fetch(request.clone());
+      received = true;
       const rateLimited = await operationStoreResponseRateLimited(response);
       recordSubrequestFinish(started, rateLimited ? "operationStoreRateLimited" : response.status, response.ok && !rateLimited);
       if (!rateLimited || attempt >= OPERATION_STORE_RATE_LIMIT_MAX_ATTEMPTS) return response;
@@ -2806,6 +2807,14 @@ async function operationStoreFetch(
       await waitForOperationStoreRetry(operationStoreRetryDelayMs(attempt, response));
     } catch (error) {
       recordSubrequestFinish(started, "operationStoreError", false);
+      if (!received && attempt === 1 && reopenRead && request.method === "GET" &&
+          error instanceof Error && !isExecutionBudgetError(error) && !operationStoreExceptionRateLimited(error) &&
+          !("overloaded" in error && error.overloaded) && !("retryable" in error && error.retryable === false) &&
+          !/overloaded|unauthori[zs]ed|forbidden|invalid|permission|denied|cancelled/i.test(error.message) &&
+          hasExecutionBudgetFor(2)) {
+        stub = reopenRead();
+        continue;
+      }
       if (!operationStoreExceptionRateLimited(error) || attempt >= OPERATION_STORE_RATE_LIMIT_MAX_ATTEMPTS) {
         throw error;
       }
