@@ -1194,6 +1194,14 @@ const TRIAGE_PREPARATION_ACTION_SCHEMA = {
   required: ["expectedTicketId", "action"],
   properties: {
     ...TRIAGE_PLAN_ACTION_SCHEMA.properties,
+    expectedClient: {
+      type: "string",
+      description: "Required for every assigned client, including TaskGroup. Copy the exact client string from this ticket's frozen evidence, preserving spaces and case. Omit target.clientName and target.clientId on assigned tickets. Only an explicit client:null permits fallback. Missing or conflicting evidence must block preparation.",
+    },
+    expectedClientHash: {
+      type: "string",
+      description: "Omit during preparation. The server derives the hash from the verified name. Never put a client ID here.",
+    },
     ticketNumber: {
       type: "string",
       description: "Optional during read-only preparation only. When omitted, the server derives the display number from expectedTicketId and requires it to belong to the exact fixed candidate set. A supplied conflicting number is rejected. The returned prepared apply action always includes ticketNumber.",
@@ -1208,6 +1216,7 @@ const TRIAGE_PREPARATION_ACTION_SCHEMA = {
 
 interface ApplyTriagePlanResult {
   ticketNumber: string;
+  preparationIssue?: "client_data_unavailable" | "assigned_client_incomplete" | "expected_client_missing" | "expected_client_mismatch";
   ticketId?: string;
   subject?: string;
   client?: string;
@@ -10004,13 +10013,17 @@ async function prepareTriagePlan(client: SuperOpsClientInstance, proposal: Apply
       results.push({ ...baseApplyResult(number, action), finalOutcome: "Blocked", failureStage: "preparationBudget", failureReason: "Preparation stopped; no complete plan is available." });
       continue;
     }
+    let preparationIssue: ApplyTriagePlanResult["preparationIssue"];
     try {
       assertExecutionBudget();
       const prefetched = canonicalTickets.get(action.expectedTicketId!.trim());
       const lookup = prefetched ? {ticket: prefetched, error: undefined} : await lookupApprovedTicket(client, number, action.expectedTicketId);
       const ticket = lookup.ticket;
       if (!ticket || lookup.error) throw new Error("Canonical ticket identity could not be established.");
-      if (ticket.client === undefined) throw new Error("Canonical client data is unavailable; missing data cannot authorize fallback assignment.");
+      if (ticket.client === undefined) {
+        preparationIssue = "client_data_unavailable";
+        throw new Error("Canonical client data is unavailable; missing data cannot authorize fallback assignment.");
+      }
       const fields: string[] = [];
       if (ticket.client === null) {
         if (action.target?.clientName || action.target?.clientId) {
@@ -10023,7 +10036,15 @@ async function prepareTriagePlan(client: SuperOpsClientInstance, proposal: Apply
         }
       } else {
         const name = ticketClientName(ticket);
-        if (!name || !ticketClientAccountId(ticket) || action.expectedClient !== name) {
+        if (!name || !ticketClientAccountId(ticket)) {
+          preparationIssue = "assigned_client_incomplete";
+          throw new Error("The assigned client record is incomplete. Keep the ticket blocked.");
+        }
+        if (action.expectedClient !== name) {
+          preparationIssue = action.expectedClient === undefined ? "expected_client_missing" : "expected_client_mismatch";
+          if (preparationIssue === "expected_client_missing") {
+            throw new Error("An assigned client requires expectedClient from this same ticket's original frozen evidence. Do not change any supplied expectation.");
+          }
           throw new Error("The frozen client name must match a complete canonical assigned client.");
         }
         const hash = stableHash(name);
@@ -10038,7 +10059,8 @@ async function prepareTriagePlan(client: SuperOpsClientInstance, proposal: Apply
     } catch (error) {
       stopped = isExecutionStopError(error);
       const metadata = safeSuperOpsErrorMetadata(error, true);
-      results.push({ ...baseApplyResult(number, action), finalOutcome: "Blocked", failureStage: stopped ? "preparationBudget" : "preparationValidation", failureReason: metadata ? "Canonical preparation read failed; no prepared plan is available." : safeErrorMessage(error), ...(metadata ? { readFailure: metadata } : {}) });
+      results.push({ ...baseApplyResult(number, action), finalOutcome: "Blocked", failureStage: stopped ? "preparationBudget" : "preparationValidation", failureReason: metadata ? "Canonical preparation read failed; no prepared plan is available." : safeErrorMessage(error), ...(metadata ? { readFailure: metadata } : {}),
+        ...(preparationIssue && !metadata && !stopped ? { preparationIssue } : {}) });
     }
   }
   const complete = results.length === expected.length && results.every(result => result.writeMethod === "dryRun");

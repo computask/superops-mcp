@@ -125,6 +125,15 @@ export async function recordTriageRunPreparation(args: Record<string, unknown>, 
       value.ok === false && value.complete === false && value.preparationOutcome === "validation_failed"
     ? "validation_failed" : value?.preparationOnly === true && value.operationCreated === false &&
       value.ok === true && value.complete === true && value.preparationOutcome === "ready" ? "ready" : "unavailable";
+  // Keep this as unavailable. A diagnostic cannot grant a retry, a lease or
+  // an apply. One matched ticket only, with no client values or free text.
+  const item = state === "unavailable" && value?.preparationOnly === true && value.operationCreated === false &&
+    value.ok === false && value.complete === false && value.preparationOutcome === "unavailable" &&
+    numbers.length === 1 && Array.isArray(value.results) && value.results.length === 1 ? value.results[0] : null;
+  const clientIssue = item?.ticketNumber === numbers[0] && item.failureStage === "preparationValidation" &&
+    item.finalOutcome === "Blocked" && item.writeAttempted === false && !item.readFailure &&
+    ["expected_client_missing", "expected_client_mismatch", "assigned_client_incomplete", "client_data_unavailable"].includes(item.preparationIssue)
+    ? item.preparationIssue as string : undefined;
   let counted: ReturnType<typeof recordTypedSubrequestStart> | undefined;
   try {
     counted = recordTypedSubrequestStart({type: "custom", operationType: "durableObject",
@@ -132,7 +141,7 @@ export async function recordTriageRunPreparation(args: Record<string, unknown>, 
     const stub = env.TRIAGE_RUN_COORDINATOR!.get(env.TRIAGE_RUN_COORDINATOR!.idFromName("supportdesk-global"));
     const response = await stub.fetch(new Request("https://coordinator.internal/internal/run-preparation/observe", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({triggerId:run.triggerId,attempt:run.attempt,invocationId,state,ticketNumbers: numbers}), signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({triggerId:run.triggerId,attempt:run.attempt,invocationId,state,ticketNumbers: numbers,clientIssue}), signal: AbortSignal.timeout(5000),
     }));
     recordSubrequestFinish(counted, response.status, response.ok);
   } catch { if (counted) recordSubrequestFinish(counted, "observationUnavailable", false); }

@@ -56,7 +56,46 @@ describe("read-only complete triage preparation", () => {
     const definition = getTicketsTools().tools.find(tool => tool.name === "superops_tickets_prepare_triage_plan")!;
     const schema = definition.inputSchema.properties.actions as { items: { properties: { target: { properties: Record<string, unknown> } } } };
     expect(schema.items.properties.target.properties).not.toHaveProperty("techGroupName");
+    expect(schema.items.properties).toMatchObject({
+      expectedClient: {description: expect.stringContaining("Required for every assigned client")},
+      expectedClientHash: {description: expect.stringContaining("Never put a client ID here")},
+    });
     expect(publishToolDefinition(definition).annotations?.readOnlyHint).toBe(true);
+  });
+  it.each([
+    ["expected_client_missing", original.client, undefined],
+    ["expected_client_mismatch", original.client, "Synthetic client"],
+    ["expected_client_mismatch", original.client, "SyntheticClient"],
+    ["expected_client_mismatch", original.client, original.client.accountId],
+    ["assigned_client_incomplete", {name: original.client.name}, original.client.name],
+    ["assigned_client_incomplete", {accountId: original.client.accountId}, original.client.name],
+    ["client_data_unavailable", undefined, original.client.name],
+  ] as const)("reports %s without filling or replacing the frozen client", async (issue,client,expectedClient) => {
+    const input = proposal();
+    if (expectedClient === undefined) delete (input.actions[0] as Partial<typeof input.actions[0]>).expectedClient;
+    else input.actions[0].expectedClient = expectedClient;
+    query.mockResolvedValue({getTicket: {...original, client}});
+    const {data} = await prepare(input);
+    expect(data).toMatchObject({ok:false, complete:false, operationCreated:false, preparationOutcome:"unavailable",
+      results:[{ticketNumber:"90101", finalOutcome:"Blocked", writeAttempted:false, failureStage:"preparationValidation", preparationIssue:issue}]});
+    expect(data.preparedPlan).toBeUndefined();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(mutate).not.toHaveBeenCalled();
+  });
+  it("requires the exact observed name even for an existing TaskGroup assignment", async () => {
+    const input=proposal();
+    const client={accountId:"2993553194649526272",name:"TaskGroup"};
+    const normal=query.getMockImplementation()!;
+    query.mockImplementation(async (doc: string,...args: unknown[]) => doc.includes("getFields")
+      ? normal(doc,...args) : {getTicket:{...original,client}});
+    input.actions[0].expectedClient="Task Group";
+    expect((await prepare(input)).data.results[0].preparationIssue).toBe("expected_client_mismatch");
+    input.actions[0].expectedClient=client.name;
+    const {data}=await prepare(input);
+    expect(data.complete).toBe(true);
+    expect(data.preparedPlan.actions[0].target).not.toHaveProperty("clientName");
+    expect(data.preparedPlan.actions[0].target).not.toHaveProperty("clientId");
+    expect(mutate).not.toHaveBeenCalled();
   });
   it("derives an omitted display number from the exact immutable identity without another read or a write", async () => {
     const input=proposal();

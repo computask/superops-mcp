@@ -105,6 +105,25 @@ describe("automatic triage write leases", () => {
     expect(observation).toEqual({triggerId,attempt:1,invocationId:start.preparationInvocationId,state:"validation_failed",ticketNumbers:["90007"]});
     expect(JSON.stringify(observation)).not.toMatch(/private|note|error|actions/);
   });
+  it("sends only a recognised diagnostic tied to a single blocked preparation",async()=>{
+    const {env,fetcher}=environment();
+    const item={ticketNumber:"90007",failureStage:"preparationValidation",finalOutcome:"Blocked",
+      writeAttempted:false,preparationIssue:"expected_client_missing",failureReason:"private fixture"};
+    const variants=[{}, {preparationIssue:"private fixture"}, {ticketNumber:"90008"}, {writeAttempted:true},
+      {finalOutcome:"Skipped"}, {readFailure:{}}, {failureStage:"preparationBudget"}];
+    await runWithTriageLeaseEnvironment({...env,TRIAGE_RUN_START_GUARD_ENABLED:"true"},()=>
+      runWithTriageRunContext({triggerId,attempt:1},()=>runWithExecutionContext("prepare",async()=>{
+        for(const patch of variants)await recordTriageRunPreparation({batchId:triggerId,expectedCandidateTicketNumbers:["90007"]},
+          {ok:false,complete:false,preparationOnly:true,operationCreated:false,preparationOutcome:"unavailable",results:[{...item,...patch}]});
+      })));
+    expect(fetcher).toHaveBeenCalledTimes(variants.length);
+    for(const [index,[request]] of fetcher.mock.calls.entries()){
+      const body=await request.json() as Record<string,unknown>;
+      expect(body.state).toBe("unavailable");
+      expect(body.clientIssue).toBe(index===0?"expected_client_missing":undefined);
+      expect(JSON.stringify(body)).not.toContain("private fixture");
+    }
+  });
   it("marks an untyped preparation error unavailable instead of fabricating a validation cause",async()=>{
     const {env,fetcher}=environment();
     await runWithTriageLeaseEnvironment({...env,TRIAGE_RUN_START_GUARD_ENABLED:"true"},()=>

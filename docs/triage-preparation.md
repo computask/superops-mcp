@@ -41,6 +41,22 @@ For an explicitly null client, it adds both fixed TaskGroup target fields if
 absent. Missing client data remains unknown and blocks preparation. Existing
 assignments and frozen snapshot expectations cannot be silently refreshed.
 
+The read-only preparation schema now makes the assigned-client requirement
+explicit, including when TaskGroup is already assigned. A blocked item reports
+one of four codes when the cause is known.
+
+| Code | Meaning |
+| --- | --- |
+| `expected_client_missing` | The proposal omitted the name for an assigned client. Only the existing single correction from verified original evidence is available. |
+| `expected_client_mismatch` | The supplied name differs from the canonical name. Preserve the original expectation and stop. |
+| `assigned_client_incomplete` | The assigned client lacks a usable name or account ID. |
+| `client_data_unavailable` | The canonical read omitted the client field. |
+
+For a single blocked item the existing internal preparation observation
+can carry the code without client values. Its state remains unavailable.
+The coordinator correlates a matching callback to that invocation for
+diagnostics. It never fills a client value or authorizes an operation.
+
 Copy the complete prepared object unchanged to the separately reviewed apply
 tool, after the existing diagnostic intent receipt when capture is enabled.
 Do not add `dryRun` or change defaults afterward. `policyContractVersion` and

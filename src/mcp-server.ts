@@ -881,7 +881,8 @@ function triageFailureDiagnostics(
               item.primaryGraphqlClassification ?? item.terminalFailureClass ?? item.initialFailureClass,
             );
             const errorCode = safeFailureDiagnosticToken(
-              item.primaryGraphqlCode ?? item.terminalFailureClass ?? item.terminalReason,
+              item.primaryGraphqlCode ?? item.terminalFailureClass ?? item.terminalReason ??
+                (toolName === "superops_tickets_prepare_triage_plan" ? item.preparationIssue : undefined),
             );
             const message = safeFailureDiagnosticMessage(
               item.failureReason ?? item.terminalFailureReason ?? item.initialFailureReason,
