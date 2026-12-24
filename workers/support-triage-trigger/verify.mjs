@@ -7,7 +7,7 @@ const require=createRequire(import.meta.url);
 const wranglerRequire=createRequire(require.resolve('wrangler/package.json'));
 const {Miniflare}=wranglerRequire('miniflare');
 const code=readFileSync(new URL('./src/index.js',import.meta.url));
-assert.equal(createHash('sha256').update(code).digest('hex'),'1b0b96a11ac89bdce03947825a07d8f4ecb2502f46887dd6f67bc425a25b04ce','Reviewed production module must match the provenance record');
+assert.equal(createHash('sha256').update(code).digest('hex'),'113e476370460bf67471a0c2be49fa12b2da6b268835d5d1f50635c02dba84a8','Reviewed production module must match the provenance record');
 const config=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 assert.equal(config.name,'support-triage-trigger');
 assert.equal(config.no_bundle,true);
@@ -17,6 +17,10 @@ assert.equal(config.vars.GRAPH_TASKGROUP_MAILBOX_UPN,'supportdesk@taskgroup.co.u
 assert.deepEqual(config.triggers.crons,['* * * * *']);
 assert.equal(config.vars.TRIAGE_RECONCILIATION_ELIGIBILITY_SEPARATION_ENABLED,'true');
 assert.equal(config.vars.TRIAGE_ATTENTION_TAIL_ISOLATION_ENABLED,'true');
+assert.equal(config.vars.TRIAGE_QUEUE_CHECK_ENABLED,'true');
+assert.equal(config.vars.TRIAGE_QUEUE_REVIEW_ENABLED,'true');
+assert.deepEqual(config.services,[{binding:'TRIAGE_WRITE_GUARD_SERVICE',service:'superops-mcp'},
+  {binding:'TRIAGE_QUEUE_READER',service:'superops-mcp',entrypoint:'TriageQueueReader'}]);
 assert.deepEqual(config.durable_objects.bindings,[{name:'TRIAGE_COORDINATOR',class_name:'TriageCoordinator'},
   {name:'SUPEROPS_OPERATION_LEDGER',class_name:'SuperOpsOperationLedger',script_name:'superops-mcp'}]);
 assert.deepEqual(config.migrations,[{tag:'v1',new_sqlite_classes:['TriageCoordinator']}]);
@@ -84,6 +88,7 @@ try {
 // Run the actual maintenance and webhook handlers with SQLite storage.
 // Intercept every outbound request, including the synthetic Graph token request.
 const requests = [];
+const checks = [];
 const inboxRuntime = new Miniflare({
   modules:true, scriptPath:fileURLToPath(new URL('./src/index.js',import.meta.url)),
   compatibilityDate:'2026-07-01',
@@ -91,6 +96,16 @@ const inboxRuntime = new Miniflare({
     GRAPH_TENANT_ID:'synthetic', GRAPH_WEBHOOK_CLIENT_STATE:'synthetic-client-state',
     GRAPH_SUPPORT_MAILBOX_UPN:'desk@example.invalid', GRAPH_TASKGROUP_MAILBOX_UPN:'other@example.invalid',
     GRAPH_API_BASE_URL:'https://graph.example.invalid/v1.0'},
+  serviceBindings:{TRIAGE_QUEUE_READER:async request=>{
+    assert.equal(request.method,'GET');
+    const url=new URL(request.url);
+    checks.push(url.pathname);
+    assert.equal(url.hostname,'triage.internal');
+    if(url.pathname==='/queue')return Response.json({status:'complete',
+      rows:[{id:'777111',number:'888222',created:Date.now()-700000,updated:Date.now()-700000}]});
+    assert.equal(url.pathname,'/marker/777111');
+    return Response.json({status:'complete',marker:'absent'});
+  }},
   durableObjects:{TRIAGE_COORDINATOR:{className:'TriageCoordinator',useSQLite:true}},
   outboundService:async request=>{
     const url=new URL(request.url);
@@ -112,6 +127,10 @@ try {
   assert.equal(maintenance.subscription.status,'updated');
   assert.equal(maintenance.sweep.status,'updated');
   assert.equal(maintenance.processed.status,'idle');
+  const overview=await (await inboxRuntime.dispatchFetch('https://local/health')).json();
+  assert.equal(overview.triageQueueReviewEnabled,true);
+  assert.equal(overview.coordinator.queueReview?.status,'complete');
+  assert.deepEqual(checks,['/queue','/marker/777111']);
   assert.deepEqual(requests,['POST login.microsoftonline.com','POST graph.example.invalid',
     'POST graph.example.invalid','GET graph.example.invalid','GET graph.example.invalid']);
   const webhook=()=>inboxRuntime.dispatchFetch('https://local/graph/notifications',{method:'POST',
@@ -121,10 +140,19 @@ try {
   assert.equal((await (await webhook()).json()).accepted,1);
   assert.equal((await (await webhook()).json()).duplicates,1);
   const {coordinator}=await (await inboxRuntime.dispatchFetch('https://local/health')).json();
+  assert.equal(coordinator.queueReview.status,'complete');
+  assert.equal(coordinator.queueReview.missing,1);
+  assert.equal(coordinator.queueReview.unchecked,0);
+  assert(!/777111|888222/.test(JSON.stringify(coordinator.queueReview)));
+  const events=await (await inboxRuntime.dispatchFetch('https://local/history?limit=40')).json();
+  assert(events.events.some(row=>row.event==='queue_review'&&row.discoveredCount===1));
+  assert(!/777111|888222/.test(JSON.stringify(events)));
   assert(coordinator.mailboxes.primary.lastSweepAt && coordinator.mailboxes.secondary.lastSweepAt);
   assert(coordinator.mailboxes.secondary.lastCreatedWebhookAt);
   assert.equal(coordinator.mailboxes.primary.lastCreatedWebhookAt,null);
   assert(!/example\.invalid|second-local|first-local|local-message-only|synthetic-client-state/.test(JSON.stringify(coordinator)));
   assert.equal(requests.length,5);
+  await stub.fetch('https://coordinator.internal/internal/maintenance',{method:'POST'});
+  assert.deepEqual(checks,['/queue','/marker/777111'],'a second tick must not repeat the five-minute check');
   console.log('PASS: two Inbox subscriptions and sweeps, secondary webhook, redelivery and safe status in workerd.');
 } finally {await inboxRuntime.dispose();}

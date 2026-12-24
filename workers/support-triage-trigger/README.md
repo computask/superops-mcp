@@ -1,5 +1,53 @@
 # Email triage trigger — Git deployment
 
+## 24 December 2026 · Queue checks and retained retries
+
+The reviewed production module at e24350f had SHA-256
+1b0b96a11ac89bdce03947825a07d8f4ecb2502f46887dd6f67bc425a25b04ce.
+The current digest is checked in verify.mjs and recorded below. MCP commit
+4abebcf supplies the private TriageQueueReader binding. The same two Inboxes,
+minute maintenance trigger, coordinator, Agent, query policy and apply guards
+remain in use. No new public route or scheduled task was added.
+
+With TRIAGE_QUEUE_CHECK_ENABLED, a new email window first gets a bounded
+New Calls list through the private MCP. A matching email goes to the existing
+Agent. A complete empty window gets one delayed read after two minutes to allow
+for ingestion. The existing five-minute recovery lookback respects prior
+holds. An undispatched window can include another minute plus the configured
+grace only when there has been no intervening mail or conflicting work.
+On a repeat, up to two private markers may rule out already triaged work.
+An incomplete or unavailable response falls back to the Agent. An explicit
+throttle delays the search and preserves the original batch. The service
+cannot supply evidence or authorize a plan. Named replays, pending reads,
+nonempty frozen candidates and ambiguous work never qualify for suppression.
+Only a proven empty Agent snapshot can use this check for an Agent retry.
+The Agent input clarifies reporter field names and indices without weakening
+validation. A successful check has no Agent run or result callback.
+
+The durable queue holds up to eight independent windows, ordered by due time.
+Each keeps its exact scope, trigger, attempt and retry count. Normal fresh
+work gets priority until a retry is a minute overdue. At capacity a current
+retry stays pending while new mail waits. Existing holds retain their place.
+Health reports reconciliationHoldCount. The queue_check_* events distinguish
+deferred, empty, marked, match, unavailable and throttled decisions.
+
+With TRIAGE_QUEUE_REVIEW_ENABLED, the same maintenance tick checks New Calls
+about every five minutes, separately from dispatch. Email tickets at least
+ten minutes old are checked for a private summary. Each pass requests at most
+three notes, rotating unverified tickets and reusing positive checks only
+for unchanged revisions for less than an hour. The private cache is limited
+to one page and contains no note text. Health exposes aggregate queueReview
+counts only. A partial or failed check cannot establish a clear queue.
+The review cannot start an Agent or change a ticket. The Site gets individual
+ticket details through the viewer's read-only SuperOps access.
+
+Check npm test, npm run build and git diff --check before publishing via Git.
+To disable either check, turn off its flag through Git. To roll back code,
+allow all retained windows to drain first. Preserve the named service in
+the MCP until the trigger release no longer references it.
+
+## Earlier releases
+
 23 December 2026, two support Inboxes. The live module before this change
 matched the Git source at 2e66dea (SHA-256
 6c19d7804be2d196dbc453027afaa230ba1a4b0a9f0d540998d76021f7715934).
@@ -201,7 +249,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-1b0b96a11ac89bdce03947825a07d8f4ecb2502f46887dd6f67bc425a25b04ce.
+113e476370460bf67471a0c2be49fa12b2da6b268835d5d1f50635c02dba84a8.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.
@@ -375,9 +423,9 @@ The same Durable Object, namespace, migration and state are retained. Source
 backups do not back up its live SQLite database.
 
 The one-minute cron maintains Graph subscriptions and bounded fallback discovery.
-New-mail Graph notifications remain the primary trigger; this is not a periodic
-full-ticket-queue triage job. No email bodies or direct SuperOps requests are
-performed by this Worker. The MCP remains the mutation authority.
+New-mail Graph notifications remain the primary trigger. The queue review is
+read-only. This Worker consumes no email bodies and sends no requests directly
+to SuperOps. The MCP remains the mutation authority.
 
 Automatic run expiry now uses independent MCP-enforced write leases. Before
 releasing an expired run, the coordinator requires a live write-guard capability

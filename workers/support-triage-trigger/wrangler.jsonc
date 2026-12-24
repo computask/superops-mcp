@@ -9,7 +9,10 @@
   "preview_urls": false,
   "tail_consumers": [{ "service": "superops-api-call-log" }],
   "keep_vars": false,
-  "services": [{"binding": "TRIAGE_WRITE_GUARD_SERVICE", "service": "superops-mcp"}],
+  "services": [
+    {"binding": "TRIAGE_WRITE_GUARD_SERVICE", "service": "superops-mcp"},
+    {"binding": "TRIAGE_QUEUE_READER", "service": "superops-mcp", "entrypoint": "TriageQueueReader"}
+  ],
   "durable_objects": {
     "bindings": [
       {
@@ -40,6 +43,8 @@
     "TRIAGE_RUN_LEASE_EXPIRY_ENABLED": "true",
     "TRIAGE_STARTUP_RECOVERY_ENABLED": "true",
     "TRIAGE_PREWRITE_REASSESSMENT_ENABLED": "true",
+    "TRIAGE_QUEUE_CHECK_ENABLED": "true",
+    "TRIAGE_QUEUE_REVIEW_ENABLED": "true",
     "AUTOMATED_TRIAGE_TRIGGER_ENABLED": "true",
     "GRAPH_LIFECYCLE_NOTIFICATION_URL": "https://support-triage-trigger.sam-c6d.workers.dev/graph/lifecycle",
     "GRAPH_NOTIFICATION_URL": "https://support-triage-trigger.sam-c6d.workers.dev/graph/notifications",
