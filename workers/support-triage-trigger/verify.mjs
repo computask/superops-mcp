@@ -7,7 +7,7 @@ const require=createRequire(import.meta.url);
 const wranglerRequire=createRequire(require.resolve('wrangler/package.json'));
 const {Miniflare}=wranglerRequire('miniflare');
 const code=readFileSync(new URL('./src/index.js',import.meta.url));
-assert.equal(createHash('sha256').update(code).digest('hex'),'fe6d87d3e6bb601f82c9b00924a8c9098f4444a6b7078f1d03d65be2c391f829','Reviewed production module must match the provenance record');
+assert.equal(createHash('sha256').update(code).digest('hex'),'b2322f3ca11e3f61cf2c2e71259e9c0f5493dc1be222beb98267c8368827a3c4','Reviewed production module must match the provenance record');
 const config=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 assert.equal(config.name,'support-triage-trigger');
 assert.equal(config.no_bundle,true);
@@ -19,6 +19,8 @@ assert.equal(config.vars.TRIAGE_RECONCILIATION_ELIGIBILITY_SEPARATION_ENABLED,'t
 assert.equal(config.vars.TRIAGE_ATTENTION_TAIL_ISOLATION_ENABLED,'true');
 assert.equal(config.vars.TRIAGE_QUEUE_CHECK_ENABLED,'true');
 assert.equal(config.vars.TRIAGE_QUEUE_REVIEW_ENABLED,'true');
+assert.equal(config.vars.TRIAGE_QUEUE_RECOVERY_ENABLED,'true');
+assert.equal(config.vars.TRIAGE_DELAYED_EMAIL_LOOKBACK_SECONDS,'1800');
 assert.deepEqual(config.services,[{binding:'TRIAGE_WRITE_GUARD_SERVICE',service:'superops-mcp'},
   {binding:'TRIAGE_QUEUE_READER',service:'superops-mcp',entrypoint:'TriageQueueReader'}]);
 assert.deepEqual(config.durable_objects.bindings,[{name:'TRIAGE_COORDINATOR',class_name:'TriageCoordinator'},
@@ -37,6 +39,7 @@ const mf=new Miniflare({modules:true,scriptPath:fileURLToPath(new URL('./src/ind
 try {
   const health=await (await mf.dispatchFetch('http://local/health')).json();
   assert.equal(health.ok,true);assert.equal(health.automatedTriageTriggerEnabled,false);
+  assert.equal(health.triageQueueRecoveryEnabled,false);
   assert.equal(health.triageAgentCaptureEnabled,true);
   assert.equal(health.coordinator.mailboxes.primary.lastSweepAt,null);
   assert.equal(health.coordinator.mailboxes.secondary.lastSweepAt,null);
@@ -156,3 +159,60 @@ try {
   assert.deepEqual(checks,['/queue','/marker/777111'],'a second tick must not repeat the five-minute check');
   console.log('PASS: two Inbox subscriptions and sweeps, secondary webhook, redelivery and safe status in workerd.');
 } finally {await inboxRuntime.dispose();}
+
+// Prove that an ordinary maintenance request persists the restricted scope,
+// the real alarm path rechecks it and only the existing Agent sees the number.
+const synthetic={id:'76543211',number:'777888',created:Date.now()-844000,untouched:true};
+synthetic.updated=synthetic.created;
+const posts=[],reads=[];
+const recoveryRuntime=new Miniflare({
+  modules:true,scriptPath:fileURLToPath(new URL('./src/index.js',import.meta.url)),
+  compatibilityDate:'2026-07-01',
+  bindings:{...config.vars,GRAPH_CLIENT_ID:'fixture',GRAPH_CLIENT_SECRET:'fixture',GRAPH_TENANT_ID:'fixture',
+    GRAPH_WEBHOOK_CLIENT_STATE:'fixture',GRAPH_SUPPORT_MAILBOX_UPN:'one@example.invalid',
+    GRAPH_TASKGROUP_MAILBOX_UPN:'two@example.invalid',GRAPH_API_BASE_URL:'https://graph.example.invalid/v1.0',
+    WORKSPACE_AGENT_TRIGGER_URL:'https://agent.example.invalid/trigger',WORKSPACE_AGENT_ACCESS_TOKEN:'fixture'},
+  durableObjects:{TRIAGE_COORDINATOR:{className:'TriageCoordinator',useSQLite:true}},
+  serviceBindings:{TRIAGE_QUEUE_READER:async req=>{
+    const path=new URL(req.url).pathname;
+    reads.push(path);
+    if(path==='/queue')return Response.json({status:'complete',rows:[synthetic]});
+    assert.equal(path,'/marker/'+synthetic.id);
+    return Response.json({status:'complete',marker:'absent',noNotes:true});
+  }},
+  outboundService:async req=>{
+    const u=new URL(req.url);
+    if(u.hostname==='login.microsoftonline.com')return Response.json({access_token:'local'});
+    if(u.hostname==='agent.example.invalid'&&u.pathname==='/trigger'&&req.method==='POST'){
+      posts.push((await req.json()).input);
+      return Response.json({agent_trigger_run_id:'apirun_mock'},{status:202});
+    }
+    assert.equal(u.hostname,'graph.example.invalid');
+    if(u.pathname.endsWith('/subscriptions')){
+      const data=await req.json();
+      return Response.json({id:data.resource,resource:data.resource,expirationDateTime:data.expirationDateTime});
+    }
+    return Response.json({value:[]});
+  }
+});
+try {
+  const ns=await recoveryRuntime.getDurableObjectNamespace('TRIAGE_COORDINATOR');
+  const stub=ns.get(ns.idFromName('supportdesk-global'));
+  const tick=()=>stub.fetch('https://coordinator.internal/internal/maintenance',{method:'POST'});
+  assert.equal((await tick()).status,200);
+  // Either the alarm or the next maintenance pass can acquire the lock first.
+  assert.equal((await tick()).status,200);
+  const health=await (await recoveryRuntime.dispatchFetch('https://local/health')).json();
+  assert(health.triageQueueRecoveryEnabled);
+  assert.equal(health.triageDelayedEmailLookbackMs,1800000);
+  assert.equal(posts.length,1);
+  assert.match(posts[0],/SINGLE MISSED EMAIL: only handle #777888/);
+  assert(posts[0].includes(new Date(synthetic.created+1).toISOString()));
+  assert.deepEqual(reads,['/queue','/marker/'+synthetic.id,'/queue','/marker/'+synthetic.id]);
+  const history=await (await recoveryRuntime.dispatchFetch('https://local/history?limit=60')).json();
+  for (const event of ['queue_recovery_scheduled','dispatch_started','agent_accepted'])
+    assert.equal(history.events.filter(x=>x.event===event).length,1,event);
+  assert(!JSON.stringify([health.coordinator,history]).includes(synthetic.id));
+  assert(!JSON.stringify(health.coordinator.queueReview).includes(synthetic.number));
+  console.log('PASS: a synthetic missed email reaches one narrowly scoped, guarded Agent request through real SQLite maintenance.');
+} finally {await recoveryRuntime.dispose();}

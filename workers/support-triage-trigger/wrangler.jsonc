@@ -45,6 +45,8 @@
     "TRIAGE_PREWRITE_REASSESSMENT_ENABLED": "true",
     "TRIAGE_QUEUE_CHECK_ENABLED": "true",
     "TRIAGE_QUEUE_REVIEW_ENABLED": "true",
+    "TRIAGE_QUEUE_RECOVERY_ENABLED": "true",
+    "TRIAGE_DELAYED_EMAIL_LOOKBACK_SECONDS": "1800",
     "AUTOMATED_TRIAGE_TRIGGER_ENABLED": "true",
     "GRAPH_LIFECYCLE_NOTIFICATION_URL": "https://support-triage-trigger.sam-c6d.workers.dev/graph/lifecycle",
     "GRAPH_NOTIFICATION_URL": "https://support-triage-trigger.sam-c6d.workers.dev/graph/notifications",

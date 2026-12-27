@@ -156,6 +156,8 @@ function loadConfig(env) {
     queueReader: env.TRIAGE_QUEUE_READER,
     queueCheckEnabled: get(env, "TRIAGE_QUEUE_CHECK_ENABLED") === "true",
     queueReviewEnabled: get(env, "TRIAGE_QUEUE_REVIEW_ENABLED") === "true",
+    queueRecoveryEnabled: get(env, "TRIAGE_QUEUE_RECOVERY_ENABLED") === "true",
+    delayedEmailLookbackMs: Math.min(1800, parsePositiveSeconds(get(env, "TRIAGE_DELAYED_EMAIL_LOOKBACK_SECONDS"), 1800)) * 1000,
     acceptedRunMaxAgeMs: parsePositiveSeconds(
       get(env, "TRIAGE_ACCEPTED_RUN_MAX_AGE_SECONDS"),
       DEFAULT_ACCEPTED_RUN_MAX_AGE_SECONDS
@@ -1113,6 +1115,9 @@ var DISPATCH_HISTORY_EVENTS = /* @__PURE__ */ new Set([
   "queue_check_unavailable",
   "queue_check_throttled",
   "queue_review",
+  "queue_recovery_scheduled",
+  "delayed_email_recovery_scheduled",
+  "queue_recovery_stopped",
   "batch_failed",
   "orphan_recovered",
   "reconciliation_parked",
@@ -1309,13 +1314,17 @@ function normalizedTriageRunScope(value) {
     const replayOfEventId = boundedInteger2(value.replayOfEventId, 1);
     if (targetTicketNumbers !== void 0 && (!Array.isArray(targetTicketNumbers) || targetTicketNumbers.length !== 1 || typeof targetTicketNumbers[0] !== "string" || !SAFE_TICKET_NUMBER_PATTERN.test(targetTicketNumbers[0]))) return null;
     if (replayOfEventId === null || replayOfEventId !== void 0 && targetTicketNumbers === void 0) return null;
+    const recoveryTicketId = value.recoveryTicketId;
+    if (recoveryTicketId !== undefined && (typeof recoveryTicketId !== "string" || !/^[1-9]\d{0,23}$/.test(recoveryTicketId) ||
+        replayOfEventId !== undefined || !targetTicketNumbers || Date.parse(createdTo) - Date.parse(createdFrom) !== 1)) return null;
     return {
       mode: "new-email-tickets",
       createdFrom,
       createdTo,
       source: "EMAIL",
       ...targetTicketNumbers === void 0 ? {} : { targetTicketNumbers },
-      ...replayOfEventId === void 0 ? {} : { replayOfEventId }
+      ...replayOfEventId === void 0 ? {} : { replayOfEventId },
+      ...recoveryTicketId === undefined ? {} : { recoveryTicketId }
     };
   }
   if (value.mode === "full-new-calls" && (value.reason === "configured" || value.reason === "lifecycle-recovery")) {
@@ -2128,7 +2137,10 @@ function buildAgentInput(triggerId, scope, attempt = 1, resultCallbackEnabled = 
     "Plan the single field-options lookup after establishing each candidate's evidence-supported disposition and required action fields. If resolve_no_action is warranted or still under consideration, include any missing cause and resolutionCode in that same lookup, alongside the other missing required fields. Do not consume the one lookup on leave-only fields and then switch to resolve with unqueried closure fields. For customer_request, manual_intake or engineer_review with action leave, missing closure-only cause/resolutionCode is not a reason to stop; preserve New Calls and use the existing apply contract. Never invent option values, resolve an actionable ticket to avoid this check, or bypass required validation. If a required option remains unavailable, report missing_field_options with the exact missing field names in the Agent conversation and no write.",
       "",
       "Scope mode: new-email-tickets",
-      ...(scope.targetTicketNumbers?.length === 1 ? [
+      ...(scope.recoveryTicketId ? [
+        `SINGLE MISSED EMAIL: only handle #${scope.targetTicketNumbers[0]} in this exact interval. Require a complete bounded query returning only this number, the same immutable ticket, still untouched and unassigned in New Calls, and no existing notes. If any check fails or the email was already handled, skip it without writing. Never expand the search.`,
+        'This catch-up requires staff review of missed alerts, including whether they can be closed. Keep New Calls. Use action "leave" and omit target.status. Use engineer_review with actionable_engineer_work for alerts requiring that review. Preserve the actual nature of the email and any real request in the classification and private summary. Never resolve, reply or send a message. If the policy cannot allow leave, defer without writing. Keep verification, private note deduplication, exact expectedUpdatedTime and all normal checks enabled.'
+      ] : scope.targetTicketNumbers?.length === 1 ? [
         `MANUAL SINGLE-TICKET REPLAY: only process ticket #${scope.targetTicketNumbers[0]}. Do not process or apply any other ticket returned by the time-window query. If that exact ticket is absent from the complete bounded New Calls candidate set, do not apply anything; report terminal_failure with failureStage=bounded_query, safe errorCode=replay_target_not_found, and exactly one not_attempted ticketOutcome for this number. Never widen this scope or run automatic empty-window recovery.`,
         "Re-read this exact ticket's current state and content using the normal bounded evidence flow. If status, identity, content, or updatedTime safety checks fail, do not write; report the ticket as skipped or deferred with the precise safe reason. Preserve all existing stale checks, note dedupe, private-note, verification, and mutation safeguards."
       ] : []),
@@ -3209,6 +3221,7 @@ function keepUnknownAcceptedLease(state, config, now) {
 }
 __name(keepUnknownAcceptedLease, "keepUnknownAcceptedLease");
 function widenTargetedEmailScopeForRecovery(state, config) {
+  if (state.pendingTriggerScope?.targetTicketNumbers) return;
   if (!config.fastTargetedModeEnabled || state.pendingTriggerScope?.mode !== "new-email-tickets" || state.pendingNotificationWindowStartedAt === null) {
     return;
   }
@@ -3670,6 +3683,25 @@ function checkRunWriteLease(state, config, body, now, validatedContinuationLease
       body.attempt !== undefined && body.attempt !== lease.attempt) return denied;
   // Even a rejected write check ends eligibility for first-read-only recovery.
   lease.writeCheckObserved = true;
+  const recovery = lease.scope?.recoveryTicketId;
+  if (recovery) {
+    const target = lease.scope.targetTicketNumbers?.[0];
+    const exact = values => Array.isArray(values) && values.length === 1 && values[0] === target;
+    if (!target || !lease.queryCompleted || !exact(lease.queryTicketNumbers) ||
+        body.expectedTicketNumbers !== undefined && !exact(body.expectedTicketNumbers) ||
+        body.itemKey !== undefined && body.itemKey !== target) return denied;
+    if (body.ticketCreatedTime !== undefined || body.ticketSource !== undefined) {
+      const proof = body.recoveryProof;
+      const updated = proof?.updatedTime;
+      const timestamp = typeof updated === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z?$/.test(updated) ?
+        Date.parse(updated.endsWith("Z") ? updated : updated + "Z") : NaN;
+      // The first mutation must still see the exact untouched revision.
+      // A subsequent private note can follow our own verified field update.
+      // The MCP continues to enforce its live per-stage revision checks.
+      if (body.itemKey !== target || proof?.ticketId !== recovery || !Number.isFinite(timestamp) ||
+          !lease.authorizedItems.includes(target) && timestamp !== Date.parse(lease.scope.createdFrom)) return denied;
+    }
+  }
   if (body.operationReference !== undefined) {
     const reference = body.operationReference;
     const refs = operationReferences(lease), existing = refs.find(ref=>ref.operationId===reference?.operationId);
@@ -4319,7 +4351,8 @@ async function readQueueService(config, id) {
     if (response.status !== 200) return unavailable;
     const data = await response.json();
     if (data?.status !== "complete") return unavailable;
-    if (id !== undefined) return ["present", "absent"].includes(data.marker) ? {status:"complete",marker:data.marker} : unavailable;
+    if (id !== undefined) return ["present", "absent"].includes(data.marker) ?
+      {status:"complete",marker:data.marker, noNotes:data.noNotes === true && data.marker === "absent"} : unavailable;
     if (!Array.isArray(data.rows) || data.rows.length > 100) return unavailable;
     const ids = new Set(), numbers = new Set(), rows = [];
     for (const row of data.rows) {
@@ -4330,7 +4363,7 @@ async function readQueueService(config, id) {
           !(row.updated === null || Number.isSafeInteger(row.updated))) return unavailable;
       ids.add(row.id);
       numbers.add(row.number);
-      rows.push({id:row.id, number:row.number, created:row.created, updated:row.updated});
+      rows.push({id:row.id, number:row.number, created:row.created, updated:row.updated, untouched:row.untouched === true});
     }
     return {status:"complete", rows};
   } catch {
@@ -4342,7 +4375,7 @@ async function queueDecision(config, scope, delayed) {
   if (list.status !== "complete") return list;
   const from = Date.parse(scope.createdFrom), to = Date.parse(scope.createdTo);
   const matching = list.rows.filter(row => row.created >= from && row.created < to);
-  if (!matching.length) return {status:"empty"};
+  if (!matching.length) return {status:"empty",rows:list.rows};
   // Only check a small repeat window for existing notes. Fresh candidates
   // should reach the normal Agent without an additional marker lookup.
   if (delayed && matching.length <= 2) {
@@ -4351,7 +4384,7 @@ async function queueDecision(config, scope, delayed) {
       if (proof.status !== "complete") return proof;
       if (proof.marker !== "present") return {status:"match"};
     }
-    return {status:"marked"};
+    return {status:"marked",rows:list.rows};
   }
   return {status:"match"};
 }
@@ -4412,9 +4445,125 @@ function emptyAfterClientRecheck(state, scope, triggerId) {
     failed.ticketOutcomes[0].outcome === "not_attempted" && failed.ticketOutcomes[0].reasonCode === "validation" &&
     failed.failureDiagnostics?.some(d => d.stage === "preparationValidation" && d.errorCode === observedClientIssue(first));
 }
+// Extra time is for finding a missed row, never for granting a wider write
+// scope. Only a complete private queue and an empty notes list can qualify.
+const RECOVERY_MAX_AGE = 72 * 3600000;
+const MAX_RECOVERY_CLAIMS = 256;
+function queueRecoveryEnabled(config) {
+  return Boolean(config.enabled && config.queueRecoveryEnabled && config.queueReader &&
+    config.queueCheckEnabled && config.queueReviewEnabled && config.fastTargetedModeEnabled &&
+    config.resultCallbackEnabled && config.scopeMode === "new-email-tickets" &&
+    config.startupRecoveryEnabled && config.runLeaseExpiryEnabled && separationEnabled(config));
+}
+function recoveryScope(row) {
+  return {mode:"new-email-tickets", createdFrom:new Date(row.created).toISOString(),
+    createdTo:new Date(row.created + 1).toISOString(), source:"EMAIL",
+    targetTicketNumbers:[row.number], recoveryTicketId:row.id};
+}
+function recoveryClaims(state, now) {
+  return (state.emailRecoveryClaims ?? []).filter(item => item.created >= now - RECOVERY_MAX_AGE);
+}
+function recoveryEligible(state, config, row, rows, now) {
+  if (!queueRecoveryEnabled(config) || !row?.untouched || row.updated !== row.created ||
+      row.created < now - RECOVERY_MAX_AGE || row.created > now - config.newEmailLookbackMs ||
+      rows.some(other => other.created === row.created && other.id !== row.id) ||
+      state.acceptedRunLeaseUnknown || state.queuedPending || state.queuedBlockedByAttention ||
+      state.unavailableRetryWindow || heldRetries(state).length || sharedRateLimitActive(state, now)) return false;
+  const scope = recoveryScope(row);
+  const claims = recoveryClaims(state, now);
+  if (claims.length >= MAX_RECOVERY_CLAIMS || claims.some(c => c.id === row.id || c.number === row.number) ||
+      scopeOverlapsAttention(state, config, scope)) return false;
+  // Do not re-open a query candidate, an operation, a failed run with unknown
+  // candidates or work older than our retained coverage. A complete earlier
+  // query for a different ticket can overlap a late ticket's timestamp.
+  const leases = state.runWriteLeases;
+  if (leases.length >= 256 && row.created <= leases[0].issuedAt) return false;
+  return !leases.some(lease =>
+    lease.queryTicketNumbers?.includes(row.number) || lease.authorizedItems.includes(row.number) ||
+    lease.scope?.targetTicketNumbers?.includes(row.number) ||
+    operationReferences(lease).some(ref => ref.ticketNumbers?.includes(row.number)) ||
+    (!lease.queryCompleted || !Array.isArray(lease.queryTicketNumbers)) &&
+      (lease.scope?.mode === "new-email-tickets" ? targetedScopesOverlap(lease.scope,scope) :
+        !Number.isFinite(lease.expiresAt) || lease.expiresAt >= row.created));
+}
+function scheduleQueueRecovery(state, config, review, now) {
+  // A complete inventory can have more note lists than this tick's budget.
+  // Only a fresh, proven absence may proceed in that case. A failed read
+  // anywhere in this pass still defers recovery.
+  const budgetOnly = review.status === "partial" && review.budgetOnly === true;
+  if (!queueRecoveryEnabled(config) || review.status !== "complete" && !budgetOnly || !review.missing ||
+      now < review.at || now - review.at > 30000 || state.pending || state.pendingTriggerId ||
+      state.executionPhase !== null || state.lifecycleRecoveryRequested || state.cooldownUntil > now) return false;
+  const candidate = review.cache.filter(row => row.marker === "absent" && row.noNotes && (!budgetOnly || row.checked === review.at) &&
+    row.created <= now - REVIEW_AGE && recoveryEligible(state,config,row,review.cache,now))
+    .sort((a,b) => a.created - b.created)[0];
+  if (!candidate) return false;
+  const scope = recoveryScope(candidate);
+  resetPendingDispatch(state);
+  state.pending = true;
+  state.pendingReason = "new_message";
+  state.pendingTriggerId = nextPendingTriggerId(state);
+  state.pendingNotificationWindowStartedAt = candidate.created;
+  state.pendingNotificationWindowEndedAt = candidate.created + 1;
+  state.pendingNotificationLookbackMs = 0;
+  state.pendingTriggerScope = scope;
+  state.executionPhase = "pending_dispatch";
+  state.dueAt = now;
+  recordDispatchHistory(state, now, {event:"queue_recovery_scheduled",source:"cron_maintenance"}, scope);
+  return true;
+}
+function recoverySummary(state, config, review, now) {
+  if (!queueRecoveryEnabled(config)) return "disabled";
+  if (state.pendingTriggerScope?.recoveryTicketId) return "in_progress";
+  if (!review || !Array.isArray(review.cache) || !["complete","partial"].includes(review.status)) return "unavailable";
+  if (!review.missing) return review.unchecked ? "unchecked" : "clear";
+  const missed = review.cache.filter(t=>t.marker === "absent");
+  const claims = recoveryClaims(state,now);
+  if (missed.length && missed.every(t=>claims.some(c=>c.id === t.id))) return "already_attempted";
+  if (review.status !== "complete" && !review.budgetOnly) return "unchecked";
+  if (!missed.some(t=>t.untouched && t.noNotes && t.created >= now - RECOVERY_MAX_AGE)) return "needs_review";
+  if (state.pending || state.queuedPending || state.cooldownUntil > now || sharedRateLimitActive(state,now) ||
+      state.unavailableRetryWindow || heldRetries(state).length) return "busy";
+  return missed.some(t=>t.noNotes && recoveryEligible(state,config,t,review.cache,now)) ? "awaiting_check" : "protected";
+}
+async function stopQueueRecovery(engine, state, now, delay) {
+  const {store,config} = engine.deps, triggerId = state.pendingTriggerId;
+  if (delay) setSharedRateLimitGate(state,config,{status:"retryable_rate_limit"},now,delay);
+  recordDispatchHistory(state,now,{event:"queue_recovery_stopped",...(delay ? {waitMs:delay} : {})},state.pendingTriggerScope);
+  const nextAt = engine.finishCurrent(state,now);
+  await store.save(state);
+  if (nextAt !== undefined) await store.setAlarm(nextAt);
+  return {status:"complete",nextAt,triggerId};
+}
+async function checkRecoveryDispatch(engine, state, now, listed) {
+  const {config} = engine.deps, scope = state.pendingTriggerScope;
+  if (state.dispatchAttempt || state.retryCount ||
+      recoveryClaims(state,now).some(c=>c.id === scope.recoveryTicketId)) {
+    // A dispatch may have succeeded even when its HTTP acknowledgement
+    // was lost. Keep that work fenced instead of starting a second Agent.
+    return engine.stopAutomaticRetry(state,null,now);
+  }
+  if (!queueRecoveryEnabled(config) || !normalizedTriageRunScope(scope) || state.queuedPending)
+    return stopQueueRecovery(engine,state,now);
+  const list = listed ? {status:"complete",rows:listed} : await readQueueService(config);
+  const row = list.rows?.find(t => t.id === scope.recoveryTicketId && t.number === scope.targetTicketNumbers[0] &&
+    t.created === Date.parse(scope.createdFrom));
+  if (list.status !== "complete" || !recoveryEligible(state,config,row,list.rows,now))
+    return stopQueueRecovery(engine,state,engine.now(),list.delay);
+  const proof = await readQueueService(config,row.id);
+  const checkedAt = engine.now();
+  if (proof.status !== "complete" || !proof.noNotes || checkedAt - now > 30000 ||
+      checkedAt - row.created > RECOVERY_MAX_AGE)
+    return stopQueueRecovery(engine,state,checkedAt,proof.delay);
+  // processAlarm persists this claim in the same state write as dispatch_started,
+  // before the Agent POST. Claims outlive list churn and failed reads.
+  state.emailRecoveryClaims = [...recoveryClaims(state,checkedAt),
+    {id:row.id, number:row.number, created:row.created, started:checkedAt}];
+}
 async function checkBeforeDispatch(engine, state, now) {
   const {config, store} = engine.deps;
   const scope = state.pendingTriggerScope, triggerId = state.pendingTriggerId;
+  if (scope?.recoveryTicketId !== undefined) return checkRecoveryDispatch(engine,state,now);
   if (!config.queueCheckEnabled || !config.queueReader || !config.fastTargetedModeEnabled ||
       !config.resultCallbackEnabled || !separationEnabled(config) || !config.runLeaseExpiryEnabled ||
       state.queueCheckBypass || state.acceptedRunLeaseUnknown || state.pendingReason !== "new_message" ||
@@ -4447,6 +4596,23 @@ async function checkBeforeDispatch(engine, state, now) {
   const decision = await queueDecision(config, scope, delayed && !afterClient);
   const checkedAt = engine.now();
   const details = {durationMs: Math.max(0, checkedAt - start), attempt: state.dispatchAttempt + 1};
+  // Only a never-dispatched, delayed check may use the older portion of the
+  // complete list. Normal fast windows, retries and manual replays stay fixed.
+  if (fresh && state.queueCheckOnly && decision.rows && state.pendingNotificationWindowStartedAt !== null &&
+      queueRecoveryEnabled(config) && checkedAt - start <= 30000) {
+    const lower = state.pendingNotificationWindowStartedAt - config.delayedEmailLookbackMs;
+    const upper = Math.min(Date.parse(scope.createdFrom), state.pendingNotificationWindowStartedAt - config.newEmailLookbackMs);
+    const row = decision.rows.filter(t => t.created >= lower && t.created < upper &&
+      recoveryEligible(state,config,t,decision.rows,checkedAt)).sort((a,b)=>b.created-a.created)[0];
+    if (row) {
+      Object.assign(scope,recoveryScope(row));
+      state.pendingNotificationWindowStartedAt = row.created;
+      state.pendingNotificationWindowEndedAt = row.created + 1;
+      state.pendingNotificationLookbackMs = 0;
+      recordDispatchHistory(state,checkedAt,{event:"delayed_email_recovery_scheduled",...details},scope);
+      return checkRecoveryDispatch(engine,state,checkedAt,decision.rows);
+    }
+  }
   if (decision.status === "throttled") {
     const nextAt = checkedAt + decision.delay;
     state.queueCheckBypass = true;
@@ -4490,11 +4656,12 @@ async function checkBeforeDispatch(engine, state, now) {
   if (nextAt !== undefined) await store.setAlarm(nextAt);
   return {status: delayed ? "complete" : "retry_scheduled", nextAt, triggerId};
 }
-// Observation only. Use the existing maintenance tick, outside the dispatch
-// lock. Persist a bounded private cache and publish aggregate counts only.
+// Read outside the lock on the existing maintenance tick. Admission uses
+// newly loaded coordinator state under the lock. Publish totals only.
 const QUEUE_REVIEW_KEY = "email-queue-review-v1";
 const REVIEW_PERIOD = 5 * 60000;
 const REVIEW_AGE = 10 * 60000;
+const REVIEW_REFRESH = 60 * 60000;
 function publicQueueReview(review) {
   if (!review || !Number.isSafeInteger(review.at)) return null;
   const available = ["complete", "partial"].includes(review.status);
@@ -4506,6 +4673,10 @@ function publicQueueReview(review) {
     total: available ? review.total : null,
     overTenMinutes: available ? review.overTenMinutes : null,
     missing: available ? review.missing : null,
+    noteReads: available ? review.noteReads ?? null : null,
+    reused: available ? review.reused ?? null : null,
+    reusedMissing: available ? review.cachedMissing ?? null : null,
+    oldestNoteCheckAt: available && review.oldestNoteCheck ? new Date(review.oldestNoteCheck).toISOString() : null,
     unchecked: available ? review.unchecked : null
   };
 }
@@ -4523,20 +4694,32 @@ async function reviewQueue(config, prior, now) {
     return review;
   }
   const previous = new Map((prior?.cache ?? []).map(entry => [entry.id,entry]));
-  // Sweep oldest unchecked work first. A stored positive requires unchanged
-  // identity and revision. Missing notes are rechecked on the next pass.
+  // Verify a new absence again on the next pass. Once confirmed, use the
+  // same one-hour bound as a positive. Never advance a cached read's age.
   const waiting = list.rows.filter(t => now - t.created >= REVIEW_AGE).map(t => {
     const old = previous.get(t.id);
-    const same = old && old.number === t.number && old.created === t.created;
-    const checked = same && old.checked <= now ? old.checked : 0;
-    const confirmed = checked && now - checked < 3600000 && t.updated !== null &&
-      t.updated === old.updated && old.marker === "present";
-    return {...t, checked, marker: confirmed ? "present" : "unknown"};
+    const same = old && old.number === t.number && old.created === t.created &&
+      old.updated === t.updated && Boolean(old.untouched) === t.untouched;
+    const checked = same && Number.isSafeInteger(old.checked) && old.checked <= now ? old.checked : 0;
+    const confirmed = checked && now - checked < REVIEW_REFRESH && t.updated !== null &&
+      (old.marker === "present" || old.marker === "absent" && old.repeatMissing === true);
+    return {...t, checked, marker:confirmed ? old.marker : "unknown",
+      repeatMissing:!!confirmed && old.marker === "absent",noNotes:!!confirmed && old.noNotes === true};
   }).sort((a,b) => a.checked - b.checked || a.created - b.created);
+  review.reused = waiting.filter(row => row.marker !== "unknown").length;
+  review.cachedMissing = waiting.filter(row => row.marker === "absent").length;
+  review.noteReads = 0;
+  let failedRead = false;
   for (const t of waiting.filter(row => row.marker === "unknown").slice(0,3)) {
+    review.noteReads++;
     const result = await readQueueService(config, t.id);
+    const old = previous.get(t.id);
+    t.repeatMissing = result.marker === "absent" && t.checked > 0 && t.checked < now &&
+      old?.marker === "absent" && old.noNotes === result.noNotes;
+    t.noNotes = result.noNotes === true;
     t.checked = now;
     if (result.status !== "complete") {
+      failedRead = true;
       if (result.status === "throttled") review.due = Math.max(review.due, now + result.delay);
       break;
     }
@@ -4546,8 +4729,11 @@ async function reviewQueue(config, prior, now) {
   review.overTenMinutes = waiting.length;
   review.missing = waiting.filter(t => t.marker === "absent").length;
   review.unchecked = waiting.filter(t => t.marker === "unknown").length;
+  review.oldestNoteCheck = waiting.filter(t => t.marker !== "unknown")
+    .reduce((oldest,row) => Math.min(oldest ?? now,row.checked),null);
   review.cache = waiting;
   review.status = review.unchecked ? "partial" : "complete";
+  review.budgetOnly = review.unchecked > 0 && !failedRead && review.noteReads === 3;
   if (!review.unchecked) review.lastComplete = now;
   if (review.missing) review.lastMissing = now;
   return review;
@@ -5557,7 +5743,8 @@ var CoordinatorEngine = class {
     const retryableEmptyTargetedQuery = report.status === "terminal_failure" && queryLease?.queryCompleted === true &&
       Array.isArray(queryLease.queryTicketNumbers) && queryLease.queryTicketNumbers.length === 0 && queryLease.queryInvocationId &&
       !effectiveReport.metadata?.failureDiagnostics?.length && !effectiveReport.metadata?.mcpExecution?.failureDiagnostics?.length &&
-      !state.emptyTargetedRecoveryPending && this.deps.config.fastTargetedModeEnabled && state.pendingTriggerScope?.mode === "new-email-tickets" && report.metadata?.failureStage === "bounded_query" && (report.metadata.ticketsConsidered ?? 0) === 0 && (report.metadata.ticketsCompleted ?? 0) === 0 && (report.metadata.ticketsDeferred ?? 0) === 0;
+      !state.emptyTargetedRecoveryPending && this.deps.config.fastTargetedModeEnabled && state.pendingTriggerScope?.mode === "new-email-tickets" &&
+      !state.pendingTriggerScope.targetTicketNumbers && report.metadata?.failureStage === "bounded_query" && (report.metadata.ticketsConsidered ?? 0) === 0 && (report.metadata.ticketsCompleted ?? 0) === 0 && (report.metadata.ticketsDeferred ?? 0) === 0;
     if (retryableEmptyTargetedQuery) {
       widenTargetedEmailScopeForRecovery(state, this.deps.config);
       state.emptyTargetedRecoveryPending = true;
@@ -7851,15 +8038,30 @@ var TriageCoordinator = class {
       const state = await storage.get(STATE_KEY);
       if (state?.sharedRateLimitUntil > now) return;
       const result = await reviewQueue(config, prior, now);
-      await storage.put(QUEUE_REVIEW_KEY, result);
-      if (result.missing || result.status !== "complete" || prior?.missing || prior?.status !== "complete") {
-        await this.exclusive(() => tryRecordHistory(new DurableObjectStore(storage), {
-          event:"queue_review", source:"cron_maintenance", batchSequence:null,
-          scopeMode:config.scopeMode, phaseStatus:result.status === "complete" ? "complete" : "failed",
-          partial:result.status === "partial", discoveredCount:result.missing, rejectedCount:result.unchecked,
-          durationMs:Math.max(0, Date.now() - now)
-        }));
-      }
+      await this.exclusive(async () => {
+        const store = new DurableObjectStore(storage);
+        await storage.put(QUEUE_REVIEW_KEY,result);
+        const changed = prior?.status !== result.status || prior?.missing !== result.missing ||
+          prior?.unchecked !== result.unchecked || prior?.total !== result.total;
+        if (changed || result.status !== "complete" || result.missing > result.cachedMissing) {
+          await tryRecordHistory(store, {
+            event:"queue_review", source:"cron_maintenance", batchSequence:null,
+            scopeMode:config.scopeMode, phaseStatus:result.status === "complete" ? "complete" : "failed",
+            partial:result.status === "partial", discoveredCount:result.missing, rejectedCount:result.unchecked,
+            durationMs:Math.max(0, Date.now() - now)
+          });
+        }
+        if (!queueRecoveryEnabled(config)) return;
+        const current = await store.load();
+        const readyAt = Date.now();
+        const claims = recoveryClaims(current,readyAt);
+        const pruned = (current.emailRecoveryClaims?.length ?? 0) > claims.length;
+        if (pruned) current.emailRecoveryClaims = claims;
+        if (scheduleQueueRecovery(current,config,result,readyAt)) {
+          await store.save(current);
+          await store.setAlarm(current.dueAt);
+        } else if (pruned) await store.save(current);
+      });
     } finally {
       this.reviewing = false;
     }
@@ -8664,8 +8866,9 @@ var TriageCoordinator = class {
         state.dispatchHistory.length
       );
       const age = state.executionPhase === "awaiting_result" ? acceptedRunAgeMs(state, Date.now()) : null;
-      const queueReview = config.queueReviewEnabled && config.queueReader
-        ? publicQueueReview(await this.state.storage.get(QUEUE_REVIEW_KEY)) : null;
+      const review = config.queueReviewEnabled && config.queueReader ? await this.state.storage.get(QUEUE_REVIEW_KEY) : null;
+      const queueReview = publicQueueReview(review);
+      if (queueReview) queueReview.recovery = recoverySummary(state,config,review,Date.now());
       return json({...status, queueReview, mailboxes: {
         primary: safeInboxStatus(state),
         secondary: hasTaskGroupInbox(config) ? safeInboxStatus(state.taskGroupInbox) : null
@@ -9123,6 +9326,10 @@ var index_default = {
         triageAttentionTailIsolationEnabled: config.attentionTailIsolationEnabled,
         triageQueueCheckEnabled: config.queueCheckEnabled && !!config.queueReader,
         triageQueueReviewEnabled: config.queueReviewEnabled && !!config.queueReader,
+        triageQueueRecoveryEnabled: queueRecoveryEnabled(config),
+        triageDelayedEmailLookbackMs: config.delayedEmailLookbackMs,
+        triageQueueRecoveryMaxAgeMs: RECOVERY_MAX_AGE,
+        triageQueueNoteRefreshMs: REVIEW_REFRESH,
         triageHoldCapacity: MAX_RECONCILIATION_HOLDS,
         triageStartupRecoveryEnabled: config.startupRecoveryEnabled,
         triagePrewriteReassessmentEnabled: config.prewriteReassessmentEnabled,

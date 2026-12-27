@@ -1,5 +1,55 @@
 # Email triage trigger — Git deployment
 
+## 27 December 2026 · Delayed mail and missed-ticket recovery
+
+The previous trigger module at 0e4c59a had SHA-256
+fe6d87d3e6bb601f82c9b00924a8c9098f4444a6b7078f1d03d65be2c391f829.
+The current module digest is recorded below and in verify.mjs. Deploy MCP
+cdb3c74 first. An older reader supplies neither the untouched flag nor
+evidence of an empty note list, so it cannot admit a recovery.
+
+The first search still starts one minute before notification. If the existing
+two-minute follow-up is empty or all its matches are marked, the coordinator
+also checks the older part of the same complete list. The limit is 30 minutes
+before notification (TRIAGE_DELAYED_EMAIL_LOOKBACK_SECONDS). Only one
+eligible ticket can be selected. The Agent receives the exact creation
+millisecond and the one allowed display number. Ordinary fast search,
+manual recovery, prior attempts and the two mailbox subscriptions retain
+their existing boundaries.
+
+The same maintenance pass checks the full email queue approximately every
+five minutes. At ten minutes of age, a ticket can enter recovery even if its
+notification never arrived. The oldest eligible ticket takes one turn when
+the coordinator is idle. Fresh notifications take priority. Each review reads
+at most three note lists. A partial review due solely to that limit can send
+a freshly checked ticket for revalidation. Any failed read defers admission.
+After two consecutive negative checks the result stays visible and can be
+reused for up to an hour, as can a positive. A changed revision invalidates
+the entry. A missing revision cannot be reused. Counts, the oldest check time
+and the aggregate recovery state are in coordinator.queueReview.
+
+Both routes require a unique timestamp, unchanged creation revision,
+unassigned and unanswered EMAIL in New Calls, no notes of any kind, and
+no prior matching candidate, known operation, conflicting hold or ambiguous
+coverage. The queue and notes must pass again at dispatch. The write lease
+checks the observed singleton query and MCP proof of the same immutable ID,
+the initial revision and a verified leave-only plan. Normal private note,
+concurrency, client and operation guards still apply. No automatic resolution
+or customer reply is permitted on this path. A saved operation can continue
+through its own guarded checkpoints.
+
+Each recovery claim is saved before the Agent request. A lost acknowledgement
+cannot start a second Agent. The eligible age limit is 72 hours. A full
+256-claim set, exhausted lease coverage, or older ticket requires review.
+Claims age out after the creation window closes. A stopped check or an
+accepted run is insufficient evidence of a note. Inspect the private summary
+and the exact operation if one was handed off.
+
+Set TRIAGE_QUEUE_RECOVERY_ENABLED to false through Git to stop new recovery
+admissions while retaining the queue check, monitor and cache. Let accepted
+work settle before reverting the lease changes. Validate both test suites,
+the Miniflare maintenance test and the module digest before publishing.
+
 ## 24 December 2026 · Client checks during preparation
 
 The previous module at 7d45ced had SHA-256
@@ -273,7 +323,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-fe6d87d3e6bb601f82c9b00924a8c9098f4444a6b7078f1d03d65be2c391f829.
+b2322f3ca11e3f61cf2c2e71259e9c0f5493dc1be222beb98267c8368827a3c4.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

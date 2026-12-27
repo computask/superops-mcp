@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const source=readFileSync(new URL('./src/index.js',import.meta.url),'utf8');
 const exposed='CoordinatorEngine,createInitialState,loadConfig,reviewQueue,publicQueueReview,readQueueService,normalizeState,'+
+  'scheduleQueueRecovery,recoverySummary,checkRunWriteLease,normalizedTriageRunScope,recoveryScope,recoveryEligible,subsetOperationId,'+
   'retainRetry,heldRetries,queuedOverlapsReconciliationHold,scopeOverlapsAttention,parkRetryForDisjointQueue,'+
   'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport,buildAgentInput';
 const mod=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {'+exposed+'};').toString('base64'));
@@ -14,7 +15,7 @@ const row=(i=1,created=start-5000,updated=created)=>({id:String(10000+i),number:
 const empty={status:'complete',metadata:{failureStage:'bounded_query',ticketsConsidered:0,ticketsCompleted:0,ticketsDeferred:0}};
 function fixture(changes={}){
   let now=start;
-  const paths=[], calls=[], alarms=[], replies=[];
+  const paths=[], calls=[], alarms=[], replies=[], checkpoints=[];
   const queueReader={fetch:async req=>{
     const path=new URL(req.url).pathname;
     paths.push(path);
@@ -27,12 +28,12 @@ function fixture(changes={}){
   }};
   const config={...mod.loadConfig({...vars,GRAPH_WEBHOOK_CLIENT_STATE:'fixture',TRIAGE_QUEUE_READER:queueReader}),...changes};
   let state={...mod.createInitialState(),subscription:{id:'primary',expirationDateTime:iso(now+3600000)}};
-  const store={load:async()=>structuredClone(state),save:async s=>{state=structuredClone(s)},setAlarm:async at=>alarms.push(at)};
+  const store={load:async()=>structuredClone(state),save:async s=>{state=structuredClone(s);checkpoints.push(structuredClone(s))},setAlarm:async at=>alarms.push(at)};
   const agent={getRunDiagnostics:async()=>({status:'completed',httpStatus:200}),trigger:async(...args)=>{
     calls.push(args);return {kind:'accepted',runId:'apirun_synthetic_'+calls.length};
   }};
   const engine=new mod.CoordinatorEngine({config,store,agent,now:()=>now});
-  return {config,engine,paths,calls,alarms,replies,get state(){return state},get now(){return now},
+  return {config,engine,paths,calls,alarms,replies,checkpoints,get state(){return state},get now(){return now},
     accept:async id=>engine.accept({value:[{subscriptionId:'primary',clientState:'fixture',changeType:'created',resourceData:{id}}]}),
     at:t=>{now=t},wake:async(t=alarms.at(-1))=>{now=t;return engine.processAlarm()},
     seed:obj=>{Object.assign(state,obj)}};
@@ -420,4 +421,206 @@ test('a failed note read does not starve the next ticket, including records with
   const r2=await mod.reviewQueue(f.config,r,start+300000);
   assert.equal(r2.missing,1);
   assert.deepEqual(f.paths.slice(-2),['/marker/10002','/marker/10001']);
+});
+
+const minute = 60000;
+const untouched = (i=1, age=844000) => ({...row(i,start-age), untouched:true});
+const clear = {status:'complete',marker:'absent',noNotes:true};
+async function reviewOne(f,t=untouched(),proof=clear) {
+  f.replies.push([t],proof);
+  return mod.reviewQueue(f.config,null,start);
+}
+test('late arrival with a 14m04 ticket offset narrows to the exact unhandled millisecond',async()=>{
+  const f=fixture(),t=untouched(),first=row(2,t.created-19000);
+  f.seed({runWriteLeases:[{triggerId:'older',attempt:1,issuedAt:start-840000,expiresAt:start-540000,
+    revokedAt:null,authorizedItems:[first.number],queryCompleted:true,queryTicketNumbers:[first.number],
+    scope:{mode:'new-email-tickets',source:'EMAIL',createdFrom:iso(first.created-60000),createdTo:iso(t.created+1149)}}]});
+  f.replies.push([first,t],[first,t],clear);
+  await f.accept('late');await f.wake();
+  assert.equal(f.calls.length,0);
+  assert.equal((await f.wake()).status,'accepted');
+  assert.equal(f.calls.length,1);
+  const [id,scope,attempt]=f.calls[0];
+  assert.equal(attempt,1);
+  assert.deepEqual(scope,mod.recoveryScope(t));
+  assert.equal(Date.parse(scope.createdTo)-Date.parse(scope.createdFrom),1);
+  assert.deepEqual(mod.normalizedTriageRunScope(scope),scope);
+  assert.deepEqual(f.paths,['/queue','/queue','/marker/'+t.id]);
+  assert(f.state.dispatchHistory.some(e=>e.event==='delayed_email_recovery_scheduled'));
+  assert.equal(f.state.emailRecoveryClaims.length,1);
+  assert.equal(f.state.runWriteLeases.at(-1).scope.recoveryTicketId,t.id);
+  const input=mod.buildAgentInput(id,scope,attempt,true);
+  assert.match(input,/SINGLE MISSED EMAIL: only handle #101/);
+  assert(!input.includes('MANUAL SINGLE-TICKET REPLAY'));
+  assert(!input.includes('#102'));
+  assert(!JSON.stringify(mod.safeCoordinatorStatus(f.state,f.now)).includes('recoveryTicketId'));
+});
+test('expanded search is limited to 30 minutes, requires affirmative untouched and no-notes proof',async()=>{
+  for(const [t,proof,count] of [
+    [untouched(1,30*minute),clear,1],[untouched(1,30*minute+1),clear,0],
+    [row(1,start-844000),clear,0],[{...untouched(),updated:start-1},clear,0],
+    [untouched(),'present',0],[untouched(),'absent',0],[untouched(),new Error('unavailable'),0],
+    [untouched(),{status:'partial',noNotes:true},0],[untouched(),{...clear,marker:'present'},0]
+  ]){
+    const f=fixture();f.replies.push([],[t],proof);await f.accept('late');await f.wake();await f.wake();
+    assert.equal(f.calls.length,count);
+    assert.equal(f.state.emailRecoveryClaims?.length??0,count);
+    if(!count)assert.ok(!f.state.pending);
+  }
+});
+test('fresh work keeps the existing fast path even with an older missing email',async()=>{
+  const f=fixture();
+  f.replies.push([untouched(),row(2)]);await f.accept('fresh');await f.wake();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0][1].createdFrom,iso(start-minute));
+  assert.equal(f.calls[0][1].targetTicketNumbers,undefined);
+  assert.deepEqual(f.paths,['/queue']);
+});
+test('queue review can claim one untouched older email even when a notification never arrived',async()=>{
+  const f=fixture(), t=untouched(1,51*3600000), second=untouched(2,14*minute);
+  f.replies.push([second,t],clear,clear);
+  const review=await mod.reviewQueue(f.config,null,start);
+  assert.equal(review.missing,2);
+  assert.equal(mod.scheduleQueueRecovery(f.state,f.config,review,start),true);
+  assert.equal(mod.scheduleQueueRecovery(f.state,f.config,review,start),false);
+  assert.deepEqual(f.state.pendingTriggerScope,mod.recoveryScope(t));
+  f.replies.push([second,t],clear);
+  assert.equal((await f.wake(start)).status,'accepted');
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(f.paths,['/queue','/marker/'+t.id,'/marker/'+second.id,'/queue','/marker/'+t.id]);
+  const beforePost=f.checkpoints.find(s=>s.emailRecoveryClaims?.length);
+  assert(beforePost.dispatchHistory.some(e=>e.event==='dispatch_started'));
+  assert.equal(beforePost.runWriteLeases.length,0);
+  const restart=fixture();restart.seed(mod.normalizeState(beforePost));
+  await restart.wake(start+10);
+  assert.equal(restart.calls.length,0);
+  assert.equal(restart.state.needsAttentionCount,1);
+  const restored=mod.normalizeState({...mod.createInitialState(),emailRecoveryClaims:f.state.emailRecoveryClaims});
+  assert.equal(mod.scheduleQueueRecovery(restored,f.config,review,start),true);
+  assert.deepEqual(restored.pendingTriggerScope,mod.recoveryScope(second));
+});
+test('never launch from an incomplete review, modified record, existing activity or expired scope',async()=>{
+  for(const [t,proof] of [[untouched(1,600000-1),clear],[untouched(1,72*3600000+1),clear],
+    [untouched(),'present'],[untouched(),'absent'],[untouched(),'unknown'],[untouched(),new Error('offline')],
+    [{...untouched(),updated:null},clear],[{...untouched(),updated:start},clear],[{...untouched(),untouched:false},clear]]){
+    const f=fixture(), review=await reviewOne(f,t,proof);
+    assert.equal(mod.scheduleQueueRecovery(f.state,f.config,review,start),false);
+    assert(!f.state.pending);
+  }
+  const f=fixture(), t=untouched(), review=await reviewOne(f,t);
+  const lease={scope:mod.recoveryScope(t),authorizedItems:[]};
+  for(const extra of [{pending:true},{queuedPending:true},{sharedRateLimitUntil:start+1},{lifecycleRecoveryRequested:true},
+    {needsAttentionScopes:[mod.recoveryScope(t)]},{unavailableRetryWindow:{scope:mod.recoveryScope(t)}},
+    {runWriteLeases:[{...lease,scope:{...lease.scope,targetTicketNumbers:undefined}}]},
+    {runWriteLeases:[{authorizedItems:[t.number],queryCompleted:true,queryTicketNumbers:[]}]},
+    {runWriteLeases:[{authorizedItems:[],queryCompleted:true,queryTicketNumbers:[t.number]}]},
+    {emailRecoveryClaims:[{id:t.id,number:t.number,created:t.created}]},
+    {emailRecoveryClaims:Array.from({length:256},(_,k)=>({...row(k+2)}))}])
+    assert.equal(mod.scheduleQueueRecovery({...f.state,...extra},f.config,review,start),false);
+  for(const flag of ['enabled','queueRecoveryEnabled','queueCheckEnabled','queueReviewEnabled','resultCallbackEnabled',
+    'startupRecoveryEnabled','runLeaseExpiryEnabled','fastTargetedModeEnabled','reconciliationEligibilitySeparationEnabled'])
+    assert.equal(mod.scheduleQueueRecovery(f.state,{...f.config,[flag]:false},review,start),false);
+  assert.equal(mod.scheduleQueueRecovery(f.state,f.config,{...review,status:'partial'},start),false);
+  assert.equal(mod.scheduleQueueRecovery(f.state,f.config,review,start+30001),false);
+  assert.equal(mod.scheduleQueueRecovery(f.state,f.config,{...review,cache:[...review.cache,untouched(2)]},start),false);
+});
+test('recheck immediately before dispatch protects staff pickup, a note, same-time collision, stale identity and failed reads',async()=>{
+  const t=untouched();
+  for(const replies of [[[]],[[t,untouched(2)]],[[{...t,number:'898'}]],[[{...t,updated:start}]],
+    [[{...t,untouched:false}]],[[{...t,id:'10004'}]],[[t],'present'],[[t],'absent'],[[t],new Error('offline')],
+    [{status:'partial',rows:[]}],[new Response('',{status:429,headers:{'Retry-After':'120'}})]]){
+    const f=fixture(), review=await reviewOne(f,t);
+    assert(mod.scheduleQueueRecovery(f.state,f.config,review,start));
+    f.replies.push(...replies);await f.wake(start);
+    assert.equal(f.calls.length,0);
+    assert.equal(f.state.emailRecoveryClaims,undefined);
+    assert(f.state.dispatchHistory.some(e=>e.event==='queue_recovery_stopped'));
+    assert(!f.state.pending);
+    if(replies[0]?.status===429)assert.equal(f.state.sharedRateLimitUntil,start+120000);
+  }
+});
+test('recovery lease checks the actual query, live identity, untouched revision and server leave-only evidence',async()=>{
+  const t=untouched(), f=fixture(), review=await reviewOne(f,t);
+  assert(mod.scheduleQueueRecovery(f.state,f.config,review,start));
+  f.replies.push([t],clear);
+  await f.wake(start);
+  const triggerId=f.calls[0][0],lease=f.state.runWriteLeases[0];
+  const input={triggerId,attempt:1,expectedTicketNumbers:[t.number],
+    operationReference:{operationId:mod.subsetOperationId(triggerId,[t.number]),ownerHash:'1234abcd'}};
+  const allowed=body=>mod.checkRunWriteLease(f.state,f.config,body,f.now+10).allowed;
+  assert(!allowed(input));
+  Object.assign(lease,{queryCompleted:true,queryTicketNumbers:[t.number,'102']});
+  assert(!allowed(input));
+  lease.queryTicketNumbers=[t.number];
+  assert(!allowed({...input,expectedTicketNumbers:['102']}));
+  assert(allowed(input));
+  const proof={ticketId:t.id,updatedTime:iso(t.created)};
+  const write={...input,itemKey:t.number,ticketSource:'EMAIL',ticketCreatedTime:iso(t.created),recoveryProof:proof};
+  for(const change of [{itemKey:'102'},{ticketSource:'CHAT'},{ticketCreatedTime:iso(t.created+1)},
+    {recoveryProof:undefined},{recoveryProof:{...proof,ticketId:'10002'}},{recoveryProof:{...proof,updatedTime:iso(start)}}])
+    assert(!allowed({...write,...change}));
+  assert.equal(lease.authorizedItems.length,0);
+  assert(allowed(write));
+  assert(allowed({...write,recoveryProof:{...proof,updatedTime:iso(start)}}));
+  assert(!allowed({...write,recoveryProof:undefined}));
+  assert(allowed({...input,itemKey:t.number}));
+});
+test('persistent missing notes remain visible with bounded reads and expire on revision changes',async()=>{
+  const f=fixture(), t=untouched(), rows=[t];
+  let review;
+  for(let i=0;i<=12;i++){
+    f.replies.push(rows);
+    if(i<2)f.replies.push(clear);
+    review=await mod.reviewQueue(f.config,review,start+i*5*minute);
+    assert.equal(review.missing,1);
+    assert.equal(review.status,'complete');
+    assert.equal(review.noteReads,i<2?1:0);
+    assert.equal(review.cachedMissing,i<2?0:1);
+  }
+  assert.equal(f.paths.filter(s=>s.startsWith('/marker/')).length,2);
+  f.replies.push(rows,clear);
+  const expired=await mod.reviewQueue(f.config,review,start+65*minute);
+  assert.equal(expired.noteReads,1);
+  f.replies.push([{...t,updated:start+66*minute,untouched:false}],'present');
+  const changed=await mod.reviewQueue(f.config,expired,start+70*minute);
+  assert.equal(changed.noteReads,1);
+  assert.equal(changed.missing,0);
+  assert.equal(changed.reused,0);
+});
+test('a large list can admit a proven miss within the note budget, but a real read failure defers work',async()=>{
+  for(const last of ['present',new Error('failed')]){
+    const f=fixture(), entries=Array.from({length:45},(_,i)=>untouched(5+i,11*minute+i*1000));
+    f.replies.push(entries,clear,'present',last);
+    const review=await mod.reviewQueue(f.config,null,start);
+    assert.equal(review.status,'partial');
+    assert.equal(review.noteReads,3);
+    assert.equal(review.budgetOnly,last==='present');
+    assert.equal(mod.scheduleQueueRecovery(f.state,f.config,review,start),last==='present');
+    assert.equal(mod.recoverySummary(f.state,f.config,review,start),last==='present'?'in_progress':'unchecked');
+  }
+});
+test('an unrelated busy run, ambiguous operation or prior claim never produces an extra catch-up',async()=>{
+  const f=fixture(), t=untouched(), review=await reviewOne(f,t);
+  const state=f.state;
+  const explain=patch=>mod.recoverySummary({...state,...patch},f.config,review,start);
+  assert.equal(explain({}),'awaiting_check');
+  assert.equal(explain({pending:true}),'busy');
+  assert.equal(explain({emailRecoveryClaims:[t]}),'already_attempted');
+  assert.equal(explain({runWriteLeases:[{authorizedItems:[],operationReference:{operationId:'op',ticketNumbers:[t.number]}}]}),'protected');
+  assert.equal(explain({needsAttentionScopes:[mod.recoveryScope(t)]}),'protected');
+  assert.equal(mod.recoverySummary(state,f.config,{...review,cache:[{...review.cache[0],noNotes:false}]},start),'needs_review');
+  assert.equal(mod.recoverySummary(state,f.config,{status:'unavailable'},start),'unavailable');
+});
+test('an incoming notification while recovery is pending has priority and is not mixed with the recovery',async()=>{
+  const f=fixture(),t=untouched(),review=await reviewOne(f,t);
+  assert(mod.scheduleQueueRecovery(f.state,f.config,review,start));
+  await f.accept('other');
+  assert(f.state.queuedPending);
+  await f.wake(start);
+  assert.equal(f.calls.length,0);
+  f.replies.push([t,row(2,start)]);
+  await f.wake(start+20000);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.calls[0][1].recoveryTicketId,undefined);
+  assert.equal(f.calls[0][1].createdFrom,iso(start-minute));
 });
