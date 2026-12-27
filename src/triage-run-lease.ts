@@ -195,6 +195,7 @@ export async function recordTriageRunQuery(args: Record<string, unknown>, result
  * Receipt GETs remain available for reconciliation after expiry. */
 export async function assertTriageRunWriteLease(input: {
   operationId?: string; ownerHash?: string; itemKey?: string; ticketCreatedTime?: string; ticketSource?: string;
+  recoveryProof?: { ticketId: string; updatedTime: string };
   expectedTicketNumbers?: string[];
 } = {}): Promise<void> {
   const env = environments.getStore();

@@ -9360,8 +9360,19 @@ function createApplyTriageContinuationAdapter(
         updatedTimeExpectation?: string,
         baselineTicket?: Ticket
       ) => {
+        // Only the server's live immutable lookup and the approved leave plan
+        // can supply this proof. The coordinator requires it for catch-up.
+        const recoveryProof = baselineTicket?.status === "New Calls" && baselineTicket.source === "EMAIL" &&
+          baselineTicket.technician === null && baselineTicket.firstResponseTime === null && baselineTicket.updatedTime &&
+          String(baselineTicket.displayId) === claim.itemKey && baselineTicket.ticketId === action?.expectedTicketId &&
+          storedParams.policyMode === "email-new-calls-v2" && action?.action === "leave" && action.target?.status == null &&
+          action.isPublicNote !== true && action.contentVerified === true && storedParams.verify !== false &&
+          storedParams.dedupeNotes !== false && !action.allowWriteIfUpdatedTimeChanged && !storedParams.allowWriteIfUpdatedTimeChanged &&
+          (mutationType === "update" || mutationType === "note")
+          ? {ticketId: baselineTicket.ticketId, updatedTime: baselineTicket.updatedTime} : undefined;
         await assertTriageRunWriteLease({ operationId: record.operationId, ownerHash: record.ownerHash,
-          itemKey: claim.itemKey, ticketCreatedTime: baselineTicket?.createdTime, ticketSource: baselineTicket?.source });
+          itemKey: claim.itemKey, ticketCreatedTime: baselineTicket?.createdTime, ticketSource: baselineTicket?.source,
+          ...(recoveryProof ? {recoveryProof} : {}) });
         const checkpointCount = mutationType === "note" ? 2 : mutationType === "resolveFallback" || mutationType === "status" ? 1 : mutationType === "classification" ? 2 : 3;
         const verificationReserve = mutationType === "note"
           ? (storedParams.verify === false ? 0 : 2)

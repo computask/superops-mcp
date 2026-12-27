@@ -6593,6 +6593,60 @@ describe("Tickets Domain", () => {
     });
   });
 
+  it.each([false, true])("uses live unassigned email state for leave-only catch-up proof (staff assigned %s)", async (assigned) => {
+    const triggerId = assigned ? "triage-45-00000000-0000-4000-8000-000000000045" : "triage-44-00000000-0000-4000-8000-000000000044";
+    const checks: Record<string, unknown>[] = [];
+    const env = {TRIAGE_RUN_WRITE_GUARD_ENABLED:"true",TRIAGE_RUN_START_GUARD_ENABLED:"true",TRIAGE_RUN_COORDINATOR:{
+      idFromName:(name:string)=>name, get:()=>({fetch:async(request:Request)=>{
+        const body = await request.json() as Record<string, unknown>;
+        if (body.ticketCreatedTime) checks.push(body);
+        return Response.json({protocol:request.url.endsWith("/start")?"triage-run-start-v1":"triage-run-lease-v1",
+          allowed: !body.ticketCreatedTime || !!body.recoveryProof, expiresAt: Date.now()+60000,
+          subsetProtocol:"triage-subset-operations-v1",settledTicketNumbers:[]});
+      }})}};
+    const time = "2026-06-25T10:00:00Z";
+    const ticket = {ticketId:"10044", displayId:"57400", subject:"Synthetic issue", createdTime:time, updatedTime:time,
+      source:"EMAIL", status:"New Calls", technician:assigned ? {id:"staff"} : null, firstResponseTime:null,
+      client:{name:"Example",accountId:"1"}};
+    let note = false;
+    mockClient.query.mockImplementation(async (query:string) => {
+      if (query.includes("getTicketList")) return {getTicketList:{tickets:[{...ticket}],
+        listInfo:{page:1,pageSize:5,hasMore:false,totalCount:1}}};
+      if (query.includes("getFields")) return {getFields:RESOLVED_OPTION_FIELDS};
+      if (query.includes("getTicketNoteList")) return {getTicketNoteList:note ?
+        [{noteId:"44",content:SCHEDULED_TRIAGE_V2_HTML_NOTE,privacyType:"PRIVATE"}] : []};
+      return {getTicket:{...ticket}};
+    });
+    mockClient.mutate.mockImplementation(async (mutation:string, variables:{input:Record<string,unknown>})=>{
+      if (mutation.includes("createTicketNote")) {
+        note = true;
+        return {createTicketNote:{noteId:"44",privacyType:"PRIVATE"}};
+      }
+      Object.assign(ticket,variables.input,{updatedTime:"2026-06-25T10:01:00Z"});
+      return {updateTicket:{ticketId:ticket.ticketId}};
+    });
+    const result = await runWithOperationStore({},()=>runWithTriageLeaseEnvironment(env,()=>
+      runWithTriageRunContext({triggerId,attempt:1},()=>runWithExecutionContext("superops_tickets_apply_triage_plan",async()=>{
+        await assertTriageRunStart();
+        return getTicketsTools().handleCall("superops_tickets_apply_triage_plan",{
+          batchId:triggerId,policyMode:"email-new-calls-v2",expectedCandidateTicketNumbers:["57400"],verify:true,dedupeNotes:true,
+          actions:[{ticketNumber:"57400",expectedTicketId:ticket.ticketId,expectedSubject:ticket.subject,expectedClient:"Example",
+            expectedStatus:"New Calls",expectedUpdatedTime:time,contentVerified:true,action:"leave",policyDisposition:"engineer_review",
+            contentEvidenceState:"meaningful",policyReason:"actionable_engineer_work",historyAssessment:SCHEDULED_TRIAGE_V2_HISTORY,
+            note:SCHEDULED_TRIAGE_V2_HTML_NOTE,isPublicNote:false,target:{...TRIAGE_TEST_CLASSIFICATION}}]});
+      }))));
+    expect(checks.length, result.content[0].text.slice(0,650)).toBeGreaterThan(0);
+    if (assigned) {
+      expect(checks[0]).not.toHaveProperty("recoveryProof");
+      expect(mockClient.mutate).not.toHaveBeenCalled();
+    } else {
+      expect(checks.map(c=>c.recoveryProof)).toEqual([{ticketId:ticket.ticketId,updatedTime:time},
+        {ticketId:ticket.ticketId,updatedTime:ticket.updatedTime}]);
+      expect(note).toBe(true);
+      expect(ticket.status).toBe("New Calls");
+    }
+  });
+
   it("keeps disjoint automatic subsets in distinct durable operations and rejects changed approved input for an existing subset", async()=>{
     const triggerId="triage-88-00000000-0000-4000-8000-000000000088";
     const env={TRIAGE_RUN_WRITE_GUARD_ENABLED:"true",TRIAGE_RUN_START_GUARD_ENABLED:"true",TRIAGE_RUN_COORDINATOR:{

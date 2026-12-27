@@ -66,6 +66,35 @@ describe("private queue reader", () => {
     ]) expect(queueRows(invalid)).toBeUndefined();
   });
 
+  it("only flags unchanged, unassigned and unanswered mail when both run guards are enforced", async () => {
+    const fresh = {...row, updatedTime: row.createdTime, technician: null, firstResponseTime: null};
+    const project = (ticket: unknown, enabled = true) => queueRows({...result, tickets: [ticket]}, enabled)?.[0];
+    expect(project(fresh)).toMatchObject({untouched: true});
+    expect(project(fresh, false)).not.toHaveProperty("untouched");
+    for (const change of [{technician: {}}, {technician: undefined}, {firstResponseTime: undefined},
+      {firstResponseTime: row.updatedTime}, {updatedTime: row.updatedTime}, {updatedTime: null}]) {
+      expect(project({...fresh, ...change})).not.toHaveProperty("untouched");
+    }
+    const submit = vi.fn(async () => Response.json({data:{getTicketList:{...result, tickets:[fresh]}}}));
+    vi.stubGlobal("fetch", submit);
+    const guarded = {...env, TRIAGE_RUN_WRITE_GUARD_ENABLED:"true", TRIAGE_RUN_START_GUARD_ENABLED:"true",
+      TRIAGE_RUN_COORDINATOR:{idFromName:(name: string) => name, get:()=>({fetch: async () => {throw Error("unused");}})}};
+    for (const [config, allowed] of [[guarded,true],[{...guarded,TRIAGE_RUN_START_GUARD_ENABLED:"false"},false],
+      [{...guarded, TRIAGE_RUN_WRITE_GUARD_ENABLED:"false"},false]] as const) {
+      const reply = await (await readTriageQueue(call(), config)).json() as {rows: {untouched?: boolean}[]};
+      expect(reply.rows[0].untouched === true).toBe(allowed);
+      expect(JSON.stringify(reply)).not.toMatch(/technician|firstResponseTime/);
+    }
+  });
+
+  it("distinguishes an empty notes list from staff activity without exposing any note", async () => {
+    for (const notes of [[], [{privacyType:"PRIVATE",content:"Internal"}], [{privacyType:"PUBLIC",content:"Public"}]]) {
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({data:{getTicketNoteList:notes}})));
+      const reply = await (await readTriageQueue(call("/marker/1234"), env)).json();
+      expect(reply).toEqual({status:"complete",marker:"absent",...(notes.length === 0 ? {noNotes:true} : {})});
+    }
+  });
+
   it("checks only private markers and never forwards note contents", async () => {
     expect(queueMarker(null)).toBe("unknown");
     expect(queueMarker([])).toBe("absent");

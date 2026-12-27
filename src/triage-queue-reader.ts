@@ -1,5 +1,6 @@
 import { getClient, isGraphQLRateLimit, runWithCredentials, SuperOpsError } from "./client.js";
 import { runtimeFlagsFromEnv } from "./audit.js";
+import { triageLeaseCapability } from "./triage-run-lease.js";
 import { runWithExecutionConfig, runWithExecutionContext } from "./execution.js";
 import { canonicalizeNoteText } from "./utils/note-canonicalization.js";
 import { buildTicketConditions, buildTicketSort, CREATED_TIME_REPORT_PAGE_SIZE } from "./domains/ticket-reporting.js";
@@ -10,7 +11,7 @@ import type { Env } from "./worker.js";
 // the binding. This read neither mints an Agent lease nor freezes candidates.
 const queueQuery = `query getTicketList($input: ListInfoInput!) {
   getTicketList(input: $input) {
-    tickets { ticketId displayId createdTime updatedTime source status }
+    tickets { ticketId displayId createdTime updatedTime source status technician firstResponseTime }
     listInfo { page pageSize totalCount hasMore }
   }
 }`;
@@ -28,13 +29,13 @@ function milliseconds(v: unknown): number {
   return Number.isFinite(n) && new Date(n).toISOString().slice(0, 19) === v.slice(0, 19) ? n : NaN;
 }
 
-export function queueRows(value: unknown) {
+export function queueRows(value: unknown, guardedRecovery = false) {
   if (!record(value) || !record(value.listInfo) || !Array.isArray(value.tickets)) return;
   const { page, pageSize, totalCount, hasMore } = value.listInfo;
   if (page !== 1 || pageSize !== CREATED_TIME_REPORT_PAGE_SIZE || hasMore !== false ||
       totalCount !== value.tickets.length || value.tickets.length > pageSize) return;
   const ids = new Set<string>(), numbers = new Set<string>();
-  const rows: { id: string; number: string; created: number; updated: number | null }[] = [];
+  const rows: { id: string; number: string; created: number; updated: number | null; untouched?: true }[] = [];
   for (const ticket of value.tickets) {
     if (!record(ticket) || ticket.status !== "New Calls" || typeof ticket.source !== "string" ||
         !/^[A-Z][A-Z0-9_]*$/.test(ticket.source)) return;
@@ -46,7 +47,12 @@ export function queueRows(value: unknown) {
     const created = milliseconds(ticket.createdTime);
     if (!Number.isFinite(created)) return;
     const updated = milliseconds(ticket.updatedTime);
-    rows.push({ id: ticket.ticketId, number, created, updated: Number.isFinite(updated) ? updated : null });
+    // Absent fields, reassignment, a response or any changed revision rule out
+    // catch-up. Do not send technician identities or the response timestamp.
+    const untouched = guardedRecovery && created === updated &&
+      ticket.technician === null && ticket.firstResponseTime === null;
+    rows.push({ id: ticket.ticketId, number, created, updated: Number.isFinite(updated) ? updated : null,
+      ...(untouched ? { untouched: true as const } : {}) });
   }
   return rows;
 }
@@ -89,7 +95,8 @@ export async function readTriageQueue(request: Request, env: Env): Promise<Respo
           page: 1, pageSize: CREATED_TIME_REPORT_PAGE_SIZE, sort: buildTicketSort(),
           condition: buildTicketConditions({ status: ["New Calls"] }),
         } });
-        const rows = queueRows(result.getTicketList);
+        const guards = triageLeaseCapability(env);
+        const rows = queueRows(result.getTicketList, guards.enforced && guards.startGuardEnforced);
         if (!rows) return unavailable();
         return Response.json({ status: "complete", rows }, { headers });
       }
@@ -97,7 +104,8 @@ export async function readTriageQueue(request: Request, env: Env): Promise<Respo
       const result = await client.query<{getTicketNoteList: unknown}>(markerQuery, { input: { ticketId } });
       const marker = queueMarker(result.getTicketNoteList);
       if (marker === "unknown") return unavailable();
-      return Response.json({ status: "complete", marker }, { headers });
+      const noNotes = Array.isArray(result.getTicketNoteList) && result.getTicketNoteList.length === 0;
+      return Response.json({ status: "complete", marker, ...(noNotes ? { noNotes: true } : {}) }, { headers });
     })));
   } catch (error) {
     if (record(error) && (error.rateLimited === true || error.httpStatus === 429 || error.status === 429 ||
