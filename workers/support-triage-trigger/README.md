@@ -1,5 +1,38 @@
 # Email triage trigger — Git deployment
 
+## 30 December 2026 · Mail bursts
+
+The previous trigger at 839b233 had module SHA-256
+b2322f3ca11e3f61cf2c2e71259e9c0f5493dc1be222beb98267c8368827a3c4.
+
+The December burst produced up to 18 candidates per search. The evidence
+reader could use its ordinary subrequest allowance on dispatcher receipts,
+checkpoints and polls before a second or third ticket was complete. The
+trigger now requests one immutable ID per evidence call, sequentially, and
+keeps one combined preparation, reviewed apply and callback.
+
+With TRIAGE_BURST_SPLIT_ENABLED a complete queue check can divide a fresh
+window at the first timestamp after up to three matches. Tickets with equal
+timestamps stay together. One exact remainder is retained in the existing
+durable queue before the first dispatch. The queue is read again on promotion.
+Both intervals are half open and cannot expand into one another on an empty
+result. Already dispatched work, operator targets and known retries stay fixed.
+Missing inventory or a full hold queue preserves the normal bounded Agent
+path. No extra concurrent Agent, schedule, status or permission is introduced.
+The queue_check_split event records the observed count and prefix size.
+An accepted start or evidence read alone cannot prove a completed ticket.
+
+When more than nine older tickets exceed the three-note allowance, use the
+next existing minute tick until the review catches up. Prioritise the second
+absence check for unchanged revisions. Preserve the hour limit, three reads
+per tick, original retry delays and separate unchecked count. A throttle or
+read error prevents early recovery.
+
+To stop new splits, disable TRIAGE_BURST_SPLIT_ENABLED through Git. Existing
+held work retains its original intervals. Preserve coordinator storage and let
+in-flight operations finish. Verify health, both inbox sweeps, callback
+counts, operation results and actual notes independently.
+
 ## 27 December 2026 · Delayed mail and missed-ticket recovery
 
 The previous trigger module at 0e4c59a had SHA-256
@@ -323,7 +356,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-b2322f3ca11e3f61cf2c2e71259e9c0f5493dc1be222beb98267c8368827a3c4.
+1d74509cddbec8b467734f95010ad8d004b9a55860fe5be981a46ee2ba60f405.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

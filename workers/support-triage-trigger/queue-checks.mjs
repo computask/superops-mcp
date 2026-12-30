@@ -6,7 +6,7 @@ const source=readFileSync(new URL('./src/index.js',import.meta.url),'utf8');
 const exposed='CoordinatorEngine,createInitialState,loadConfig,reviewQueue,publicQueueReview,readQueueService,normalizeState,'+
   'scheduleQueueRecovery,recoverySummary,checkRunWriteLease,normalizedTriageRunScope,recoveryScope,recoveryEligible,subsetOperationId,'+
   'retainRetry,heldRetries,queuedOverlapsReconciliationHold,scopeOverlapsAttention,parkRetryForDisjointQueue,'+
-  'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport,buildAgentInput';
+  'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport,buildAgentInput,partitionFreshEmail';
 const mod=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {'+exposed+'};').toString('base64'));
 const {vars}=JSON.parse(readFileSync(new URL('./wrangler.jsonc',import.meta.url),'utf8'));
 const start=Date.parse('2026-01-15T06:00:00Z');
@@ -424,6 +424,113 @@ test('a failed note read does not starve the next ticket, including records with
 });
 
 const minute = 60000;
+test('a burst drains in exact non-overlapping trios with one saved remainder across restarts',async()=>{
+  const f=fixture();
+  const rows=Array.from({length:80},(_,i)=>row(i+1,start-59000+i*800)).reverse();
+  const ids=new Set(),visited=[];
+  await f.accept('busy');
+  for(let turn=0;turn<27;turn++){
+    f.replies.push(rows);
+    if(turn===26)f.replies.push('absent');
+    const result=await f.wake();
+    assert.equal(result.status,'accepted','turn '+turn+': '+result.status);
+    const [id,scope,attempt]=f.calls.at(-1);
+    assert(!ids.has(id));ids.add(id);
+    assert.equal(attempt,1);
+    assert.match(mod.buildAgentInput(id,scope,attempt,true),/exactly ONE immutable ticket ID per call/);
+    const selected=rows.filter(t=>iso(t.created)>=scope.createdFrom&&iso(t.created)<scope.createdTo);
+    assert.equal(selected.length,turn===26?2:3);
+    visited.push(...selected.map(t=>t.number));
+    assert.equal(scope.createdFrom,turn?f.calls[turn-1][1].createdTo:iso(start-60000));
+    assert.equal(f.state.runWriteLeases.at(-1).scope.createdTo,scope.createdTo);
+    const restored=mod.normalizeState(JSON.parse(JSON.stringify(f.state)));
+    if(turn<26){
+      const held=restored.reconciliationHold;
+      assert.equal(held.scope.createdFrom,scope.createdTo);
+      assert.equal(held.scope.createdTo,iso(start+16000));
+      assert.notEqual(held.triggerId,id);
+      assert.equal(held.dispatchAttempt,0);
+      assert.equal(held.queueCheckOnly,false);
+      assert.equal(held.emptyTargetedRecoveryPending,true);
+      assert(f.checkpoints.some(s=>s.pendingTriggerId===id && s.reconciliationHold?.triggerId===held.triggerId &&
+        s.pendingTriggerScope.createdTo===held.scope.createdFrom&&s.dispatchAttempt===0));
+    }else assert.equal(restored.reconciliationHold,null);
+    f.seed(restored);
+    await f.engine.reportResult({status:'complete',triggerId:id,attempt});
+  }
+  assert.equal(f.calls.length,27);
+  assert.deepEqual(visited.sort(),rows.map(t=>t.number).sort());
+  assert.equal(f.state.pending,false);
+  assert.equal(f.state.reconciliationHold,null);
+  assert.equal(f.state.needsAttentionCount,0);
+});
+test('a retained interval that staff cleared stays empty without lookback or a start',async()=>{
+  const f=fixture(),rows=Array.from({length:7},(_,i)=>row(i+1,start-40000+i*1000));
+  f.replies.push(rows,rows.slice(0,3));
+  await f.accept('one');await f.wake();
+  const after=f.state.reconciliationHold.scope;
+  await f.engine.reportResult({status:'complete',triggerId:f.calls[0][0],attempt:1});
+  assert.equal((await f.wake()).status,'complete');
+  assert.equal(f.calls.length,1);
+  assert.equal(f.state.reconciliationHold,null);
+  assert.equal(f.state.dispatchHistory.find(e=>e.event==='queue_check_empty').scopeCreatedFrom,after.createdFrom);
+});
+test('never split a previously started or ambiguous scope, a protected scope or a replay',()=>{
+  const f=fixture(),rows=Array.from({length:6},(_,i)=>row(i+1,start-8000+i));
+  const scope={mode:'new-email-tickets',source:'EMAIL',createdFrom:iso(start-10000),createdTo:iso(start)};
+  const id='triage-2-00000000-0000-4000-8000-000000000002';
+  for(const patch of [{dispatchAttempt:1},{retryCount:1},{acceptedRunLeaseUnknown:true},
+    {pendingTicketOutcomes:[{}]},{runWriteLeases:[{triggerId:id}]},{pendingDispatchWaitReason:'unavailable_retry'},
+    {pendingTriggerScope:{...scope,targetTicketNumbers:['101']}},{pendingTriggerScope:{...scope,replayOfEventId:3}},
+    {needsAttentionScope:scope,needsAttentionScopes:[scope],candidateAttentionFenceActive:true},
+    {reconciliationHold:{scope,triggerId:'other'}},
+    {reconciliationHold:{scope:{...scope,createdTo:scope.createdFrom,createdFrom:iso(start-20000)}},
+      reconciliationBacklog:Array(7).fill({scope})}]){
+    const s={...mod.createInitialState(),triggerSequence:2,pending:true,pendingTriggerScope:scope,
+      pendingTriggerId:id,pendingNotificationWindowStartedAt:start-5000,...patch};
+    const before=structuredClone(s);
+    assert.equal(mod.partitionFreshEmail(s,f.config,s.pendingTriggerScope,rows,start),false);
+    assert.deepEqual(s,before);
+  }
+});
+test('identical timestamps are never split, even if one millisecond is oversized',async()=>{
+  for(const [times,cut] of [[[1,2,3,3,4],3],[[1,1,1,1,2],2],[[1,1,1,1],null]]){
+    const f=fixture();
+    f.replies.push(times.map((ms,i)=>row(i+1,start+ms)));
+    await f.accept('ties');await f.wake();
+    assert.equal(f.calls.length,1);
+    assert.equal(f.calls[0][1].createdTo,iso(start+(cut??16000)));
+    assert.equal(f.state.reconciliationHold?.scope.createdFrom,cut?iso(start+cut):undefined);
+  }
+});
+test('large unchanged missing queue retains both checks and returns to normal without extra agent calls',async()=>{
+  const f=fixture(),rows=Array.from({length:71},(_,i)=>row(i+1,start-3600000+i));
+  let last;
+  for(let i=0;i<48;i++){
+    f.replies.push(rows,...Array(i>=46?2:3).fill({status:'complete',marker:'absent',noNotes:true}));
+    last=await mod.reviewQueue(f.config,last,start+i*minute);
+    assert(last.noteReads<=3);
+    if(i<46)assert(last.due<=last.at+minute);
+  }
+  assert.equal(last.status,'complete');assert.equal(last.missing,71);assert.equal(last.unchecked,0);
+  assert.equal(last.due,last.at+5*minute);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.paths.filter(s=>s.startsWith('/marker/')).length,142);
+  f.replies.push(rows);
+  const cached=await mod.reviewQueue(f.config,last,last.at+5*minute);
+  assert.equal(cached.cachedMissing,71);
+  assert.equal(cached.noteReads,0);
+});
+test('an incomplete or throttled burst review never shortens the original retry delay',async()=>{
+  const f=fixture(),rows=Array.from({length:13},(_,i)=>row(i+1,start-900000+i));
+  for(const response of [new Error('failed'),new Response(null,{status:429,headers:{'Retry-After':'780'}})]){
+    f.replies.push(rows,'absent','absent',response);
+    const r=await mod.reviewQueue(f.config,null,start);
+    assert.equal(r.budgetOnly,false);
+    assert(r.due>=start+(response.status===429?780000:300000));
+    assert.equal(mod.scheduleQueueRecovery(f.state,f.config,r,start),false);
+  }
+});
 const untouched = (i=1, age=844000) => ({...row(i,start-age), untouched:true});
 const clear = {status:'complete',marker:'absent',noNotes:true};
 async function reviewOne(f,t=untouched(),proof=clear) {

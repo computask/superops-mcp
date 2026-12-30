@@ -155,6 +155,7 @@ function loadConfig(env) {
     runLeaseGuardService: env.TRIAGE_WRITE_GUARD_SERVICE,
     queueReader: env.TRIAGE_QUEUE_READER,
     queueCheckEnabled: get(env, "TRIAGE_QUEUE_CHECK_ENABLED") === "true",
+    burstLimit: get(env, "TRIAGE_BURST_SPLIT_ENABLED") === "true" ? 3 : 0,
     queueReviewEnabled: get(env, "TRIAGE_QUEUE_REVIEW_ENABLED") === "true",
     queueRecoveryEnabled: get(env, "TRIAGE_QUEUE_RECOVERY_ENABLED") === "true",
     delayedEmailLookbackMs: Math.min(1800, parsePositiveSeconds(get(env, "TRIAGE_DELAYED_EMAIL_LOOKBACK_SECONDS"), 1800)) * 1000,
@@ -1112,6 +1113,7 @@ var DISPATCH_HISTORY_EVENTS = /* @__PURE__ */ new Set([
   "queue_check_empty",
   "queue_check_marked",
   "queue_check_match",
+  "queue_check_split",
   "queue_check_unavailable",
   "queue_check_throttled",
   "queue_review",
@@ -2124,6 +2126,8 @@ function buildAgentInput(triggerId, scope, attempt = 1, resultCallbackEnabled = 
     return [
       "Run the automated SuperOps triage for only the newly created email tickets in this bounded window.",
       "Do not triage the rest of the New Calls queue.",
+      "Evidence budget for this email run: after the complete scoped query, call superops_tickets_triage_evidence_recover with exactly ONE immutable ticket ID per call. Collect each candidate separately, sequentially, using the same trigger and attempt, with conversations and private notes enabled. The connector's ten-ID schema maximum is not the safe working size. Do not repeat successful reads within an attempt. Keep the original frozen candidates, one combined eligible proposal, one reviewed apply and one callback. If a read remains pending, follow the durable pending-read and partial-evidence rules below. Never infer empty content or a missing note from a failed read.",
+      "A successful evidence read alone is never a completed ticket. If a run stops before apply, report recovered but unprocessed candidates as deferred, unless the existing note or verified operation proves prior completion. Keep the original candidate count. Never count a drafted or prepared action as a verified update.",
       "The Worker has already validated and supplied the scope. Do not report a configuration failure merely because the attached connector is labelled v6 or the runtime namespaces an action; match the action by its description and make the bounded query first after any required callback contract preflight. Use configuration failure only when the supplied scope itself is missing/malformed, no matching action is actually exposed, or the required callback contract is stale.",
       'V2 first-pass gate: use policyMode "email-new-calls-v2". During the current-triage-first stabilization stage, do not call Ticket History MCP, Supabase, or any history/similarity/recurrence/emerging search. Set every required historyAssessment dimension to unknown and resultState to degraded; omit all history/emerging note sections and never imply history was checked or that no history exists. Complete bounded current-ticket evidence and the single safe apply without delaying for history; preserve exact-window, identity, content, stale-write, client, deduplication, verification, and no-replay safeguards.',
       "Email routing rule: this is a customer-email intake workflow. Any ticket that needs a human or engineer reply, clarification, investigation, or follow-up must remain in New Calls: use policyDisposition customer_request, manual_intake, or engineer_review as appropriate, but always use action leave and omit target.status. Never use action update or set Awaiting Engineer in email-new-calls-v2. Only a conclusively no-action item may use resolve_no_action with action resolve.",
@@ -4386,7 +4390,52 @@ async function queueDecision(config, scope, delayed) {
     }
     return {status:"marked",rows:list.rows};
   }
-  return {status:"match"};
+  return {status:"match",matching};
+}
+// Split only before the very first lease, using a complete inventory. Keep
+// the remainder as ONE durable, exact interval. Re-check it on promotion so
+// new staff activity, late visibility and other queued mail cannot be lost.
+function partitionFreshEmail(state,config,scope,matching,now) {
+  const max = config.burstLimit;
+  if (!Number.isSafeInteger(max) || max < 1 || !Array.isArray(matching) || matching.length <= max ||
+      state.pendingTriggerScope !== scope || scope.mode !== "new-email-tickets" || scope.source !== "EMAIL" ||
+      scope.targetTicketNumbers || scope.replayOfEventId !== undefined || scope.recoveryTicketId ||
+      state.dispatchAttempt || state.retryCount || state.pendingTicketOutcomes?.length ||
+      state.runWriteLeases.some(l => l.triggerId === state.pendingTriggerId) ||
+      heldRetries(state).length >= MAX_RECONCILIATION_HOLDS || state.acceptedRunLeaseUnknown ||
+      state.pendingDispatchWaitReason === "unavailable_retry" || !finiteScopeBounds(scope) ||
+      scopeOverlapsAttention(state,config,scope) || heldScopes(state).some(other=>targetedScopesOverlap(scope,other))) return false;
+  const from = Date.parse(scope.createdFrom), to = Date.parse(scope.createdTo);
+  const times = matching.map(t=>t.created).sort((a,b)=>a-b);
+  if (times.some(t=>!Number.isSafeInteger(t)||t<from||t>=to) || to>now) return false;
+  // No two tickets created in the same millisecond may be separated. If the
+  // first timestamp alone exceeds the limit, give that group its own turn.
+  let count = max;
+  while (count>0 && times[count]===times[count-1]) count--;
+  if (!count) count=times.findIndex(t=>t!==times[0]);
+  if (count<1) return false;
+  const cut = times[count], boundary = new Date(cut).toISOString();
+  const suffix = reconciliationHoldFromPending(state,now);
+  if (!suffix) return false;
+  const sequence = state.triggerSequence;
+  Object.assign(suffix,{triggerId:nextPendingTriggerId(state),scope:{...scope,createdFrom:boundary},
+    notificationWindowStartedAt:cut,notificationWindowEndedAt:to,notificationLookbackMs:0,
+    queueCheckOnly:false,emptyTargetedRecoveryPending:true,dueAt:now});
+  if (!retainRetry(state,suffix)) {
+    state.triggerSequence=sequence;
+    return false;
+  }
+  // A slice is already final. Empty/stale rechecks must not widen across
+  // the cut or turn a retained slice into a new lookback window.
+  scope.createdTo=boundary;
+  state.pendingNotificationWindowStartedAt=from;
+  state.pendingNotificationWindowEndedAt=cut;
+  state.pendingNotificationLookbackMs=0;
+  state.queueCheckOnly=false;
+  state.emptyTargetedRecoveryPending=true;
+  recordDispatchHistory(state,now,{event:"queue_check_split",attempt:1,
+    discoveredCount:matching.length,acceptedCount:count},scope);
+  return true;
 }
 const CLIENT_PREPARATION_ISSUES = new Set(["expected_client_missing", "expected_client_mismatch",
   "assigned_client_incomplete", "client_data_unavailable"]);
@@ -4576,7 +4625,8 @@ async function checkBeforeDispatch(engine, state, now) {
     eligibleEmptyQueryRefresh(state, config, previous, state.dispatchAttempt + 1);
   const afterClient = !fresh && !repeat && emptyAfterClientRecheck(state, scope, triggerId);
   if (!fresh && !repeat && !afterClient) return;
-  const delayed = !!repeat || state.queueCheckOnly || afterClient;
+  const fixedRemainder = fresh && state.emptyTargetedRecoveryPending && !state.queueCheckOnly;
+  const delayed = !!repeat || state.queueCheckOnly || afterClient || fixedRemainder;
   // Only an as-yet undispatched check may use the late-ingestion grace.
   // Never claim future mail while it waits, or grow into an intervening
   // notification, an active hold, or a previous failure.
@@ -4625,6 +4675,11 @@ async function checkBeforeDispatch(engine, state, now) {
     return {status:"retry_scheduled", nextAt, triggerId};
   }
   if (decision.status === "unavailable" || decision.status === "match") {
+    if (fresh && decision.status==="match" && checkedAt-start<=30000 &&
+        partitionFreshEmail(state,config,scope,decision.matching,checkedAt)) {
+      // Save both sides together before any external Agent request.
+      await store.save(state);
+    }
     recordDispatchHistory(state, checkedAt, {event:"queue_check_" + decision.status, ...details}, scope);
     return;
   }
@@ -4710,7 +4765,16 @@ async function reviewQueue(config, prior, now) {
   review.cachedMissing = waiting.filter(row => row.marker === "absent").length;
   review.noteReads = 0;
   let failedRead = false;
-  for (const t of waiting.filter(row => row.marker === "unknown").slice(0,3)) {
+  const outstanding = waiting.filter(row => row.marker === "unknown");
+  // A large queue used to rotate an unconfirmed absence out of the next
+  // pass, losing the first read forever. Finish the pair while the revision
+  // is still current. Failed or revisionless reads rotate as before.
+  if (outstanding.length > 3) {
+    const confirm = t => t.updated!==null && t.checked>0 && now-t.checked<REVIEW_REFRESH &&
+      previous.get(t.id)?.marker==="absent" && !previous.get(t.id)?.repeatMissing;
+    outstanding.sort((a,b)=>Number(confirm(b))-Number(confirm(a)));
+  }
+  for (const t of outstanding.slice(0,3)) {
     review.noteReads++;
     const result = await readQueueService(config, t.id);
     const old = previous.get(t.id);
@@ -4734,6 +4798,11 @@ async function reviewQueue(config, prior, now) {
   review.cache = waiting;
   review.status = review.unchecked ? "partial" : "complete";
   review.budgetOnly = review.unchecked > 0 && !failedRead && review.noteReads === 3;
+  // Use the next existing minute tick while clearing a bounded backlog.
+  // A real error or throttle keeps the usual backoff. Never exceed three
+  // note reads per pass or shorten the configured freshness period.
+  if (review.budgetOnly && review.overTenMinutes > 9 &&
+      outstanding.some(t=>t.updated!==null)) review.due=now+50000;
   if (!review.unchecked) review.lastComplete = now;
   if (review.missing) review.lastMissing = now;
   return review;
@@ -9326,6 +9395,7 @@ var index_default = {
         triageAttentionTailIsolationEnabled: config.attentionTailIsolationEnabled,
         triageQueueCheckEnabled: config.queueCheckEnabled && !!config.queueReader,
         triageQueueReviewEnabled: config.queueReviewEnabled && !!config.queueReader,
+        triageBurstWindowLimit: config.queueCheckEnabled && config.queueReader ? config.burstLimit : 0,
         triageQueueRecoveryEnabled: queueRecoveryEnabled(config),
         triageDelayedEmailLookbackMs: config.delayedEmailLookbackMs,
         triageQueueRecoveryMaxAgeMs: RECOVERY_MAX_AGE,
