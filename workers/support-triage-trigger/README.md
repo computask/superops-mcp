@@ -1,5 +1,33 @@
 # Email triage trigger — Git deployment
 
+## 30 December 2026 · Arrivals during a burst
+
+The previous trigger at b02be82 had module SHA-256
+a7c89e0bfd54ca06b970385ff1a8ac848f2d4da7d4de62d0dd7bbe442c9c2ff6.
+
+The original 80-ticket test started with the entire list visible. When
+notifications arrived during active runs, an overlapping lookback could
+park part of an undispatched remainder for manual attention. That prevented
+the next split. A later notification could also overtake an older window
+while the older tickets were still being imported.
+
+Mark a split remainder explicitly in the existing hold. Preserve overlapping
+queued mail until that remainder gets its first turn. The flag survives a
+restart only for an exact, unattempted interval. Normal retry, attention and
+lease checks still apply. When finishing a run, reserve the next ordinary
+window if it is waiting for ingestion and has priority. Keep its existing
+deadline, cooldown, rate limits and any earlier deferred work.
+
+The rolling arrival test uses synthetic tickets, advancing the clock through
+notifications, alarms and successful callbacks. A separate offline replay
+used the timing of 80 arrivals, with simulated visibility and successful
+callbacks. In the first scenario the previous module selected 75 distinct
+tickets and sent up to ten together. The updated module selected 80 once
+each in 29 runs of up to three. All 19 timing variations selected 80 once
+each. This measures dispatch coverage only. In the first scenario 37 tickets
+waited longer than ten minutes for dispatch. A real run can still fail,
+take longer or require protected manual review.
+
 ## 30 December 2026 · Busy queue checks
 
 The previous trigger at 726bda3 had module SHA-256
@@ -369,7 +397,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-a7c89e0bfd54ca06b970385ff1a8ac848f2d4da7d4de62d0dd7bbe442c9c2ff6.
+80bce60cf4f761e864dcf4f77bbd4129a1c5e82ba84fd588ea2f08f36c9107cc.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

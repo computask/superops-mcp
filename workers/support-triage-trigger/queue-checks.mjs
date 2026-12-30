@@ -501,6 +501,166 @@ test('a burst drains in exact non-overlapping trios with one saved remainder acr
   assert.equal(f.state.reconciliationHold,null);
   assert.equal(f.state.needsAttentionCount,0);
 });
+test('new mail overlapping an unstarted burst remainder cannot quarantine it or bypass the next split',async()=>{
+  const f=fixture(),rows=Array.from({length:10},(_,i)=>row(i+1,start-10000+i*1000));
+  f.replies.push(rows,rows.slice(3));
+  await f.accept('first');await f.wake();
+  const retained=structuredClone(f.state.reconciliationHold);
+  assert.equal(retained.scope.createdFrom,iso(rows[3].created));
+  f.seed(mod.normalizeState(JSON.parse(JSON.stringify(f.state))));
+  f.at(start+30000);await f.accept('later');
+  assert(f.state.queuedPending);
+  assert.equal(f.state.attentionBlockedWindow,null);
+  assert.deepEqual(f.state.reconciliationHold,retained);
+  assert(!f.state.dispatchHistory.some(e=>e.event==='attention_prefix_parked'));
+  f.at(start+48000);
+  await f.engine.reportResult({status:'complete',triggerId:f.calls[0][0],attempt:1});
+  assert.equal(f.state.pendingTriggerId,retained.triggerId);
+  assert.equal((await f.wake()).status,'accepted');
+  assert.equal(f.calls[1][1].createdFrom,retained.scope.createdFrom);
+  assert.equal(f.calls[1][1].createdTo,iso(rows[6].created));
+  assert.equal(f.state.reconciliationHold.scope.createdFrom,iso(rows[6].created));
+  assert.equal(f.state.reconciliationHold.scope.createdTo,retained.scope.createdTo);
+  assert(f.state.queuedPending);
+});
+test('a later notification cannot jump ahead of an older ordinary window still waiting for ingestion',async()=>{
+  const f=fixture();
+  f.replies.push([row()],[row(2,start+20000),row(3,start+120000)],[row(4,start+138000)]);
+  await f.accept('one');await f.wake();
+  f.at(start+20000);await f.accept('early');
+  f.at(start+120000);await f.accept('late');
+  const due=f.state.queuedDueAt;
+  assert.equal(due,start+136000);
+  f.at(start+126000);
+  await f.engine.reportResult({status:'complete',triggerId:f.calls[0][0],attempt:1});
+  f.seed(mod.normalizeState(JSON.parse(JSON.stringify(f.state))));
+  f.at(start+130000);await f.accept('later');
+  assert.equal(f.state.pendingNotificationWindowStartedAt,start+20000);
+  assert.equal(f.state.dueAt,due);
+  assert.equal(f.state.queuedNotificationWindowStartedAt,start+130000);
+  assert.equal(f.state.queuedDueAt,start+146000);
+  assert.equal(f.calls.length,1);
+  assert.equal((await f.wake()).status,'accepted');
+  assert.equal(f.now,due);
+  assert.equal(f.calls[1][1].createdFrom,iso(start-40000));
+  assert.equal(f.calls[1][1].createdTo,iso(due));
+  f.at(start+154000);
+  await f.engine.reportResult({status:'complete',triggerId:f.calls[1][0],attempt:1});
+  assert.equal((await f.wake()).status,'accepted');
+  assert(Date.parse(f.calls[2][1].createdFrom)<=start+138000);
+  assert(Date.parse(f.calls[2][1].createdTo)>start+138000);
+  await f.engine.reportResult({status:'complete',triggerId:f.calls[2][0],attempt:1});
+  assert(!f.state.pending&&!f.state.queuedPending&&!f.state.attentionBlockedWindow);
+});
+test('only a never-attempted exact burst remainder keeps the fresh marker across restarts',async()=>{
+  const f=fixture();
+  f.replies.push(Array.from({length:5},(_,i)=>row(i+1,start-5000+i*1000)));
+  await f.accept('first');await f.wake();
+  const r=f.state.reconciliationHold;
+  assert.equal(r.burstRemainder,true);
+  const restore=patch=>mod.normalizeState({...structuredClone(f.state),reconciliationHold:{...r,...patch}}).reconciliationHold;
+  assert.equal(restore({}).burstRemainder,true);
+  for(const change of [{dispatchAttempt:1},{retryCount:1},{queueCheckOnly:true},{emptyTargetedRecoveryPending:false},
+    {notificationLookbackMs:1},{notificationWindowStartedAt:r.notificationWindowStartedAt-1},
+    {notificationWindowEndedAt:r.notificationWindowEndedAt+1},{burstRemainder:undefined}])
+    assert.equal(restore(change).burstRemainder,undefined);
+});
+test('an overlapping burst leaves an actual failure protected when the queued notification is released',async()=>{
+  const f=fixture(),rows=Array.from({length:6},(_,i)=>row(i+1,start-10000+i*1000));
+  f.replies.push(rows,rows.slice(3),[row(7,start+35000)]);
+  await f.accept('first');await f.wake();
+  const held=f.state.reconciliationHold;
+  const protectedRange={...held.scope,createdFrom:iso(start-32000),createdTo:iso(start-16000)};
+  f.seed({needsAttentionScopes:[protectedRange],needsAttentionScope:protectedRange,candidateAttentionFenceActive:true});
+  f.at(start+30000);await f.accept('more');
+  f.at(start+51000);await f.engine.reportResult({status:'complete',triggerId:f.calls[0][0],attempt:1});
+  assert.equal((await f.wake()).status,'accepted');
+  assert.equal(f.calls[1][0],held.triggerId);
+  assert.deepEqual(f.calls[1][1],held.scope);
+  f.at(start+91000);await f.engine.reportResult({status:'complete',triggerId:f.calls[1][0],attempt:1});
+  assert.equal((await f.wake()).status,'accepted');
+  assert(f.calls[2][1].createdFrom>=protectedRange.createdTo);
+  assert.deepEqual(f.state.needsAttentionScopes,[protectedRange]);
+  assert(mod.scopeOverlapsAttention(f.state,f.config,protectedRange));
+});
+test('waiting ordinary mail cannot get an early dispatch or take the place of an older retry',()=>{
+  for(const mode of ['throttle','earlier retry','overlap','unavailable','lifecycle','disabled','cooldown']){
+    const f=fixture(mode==='disabled'?{burstLimit:0}:{}),s=f.state;
+    Object.assign(s,{queuedPending:true,queuedReason:'new_message',queuedDueAt:start+16000,
+      queuedNotificationWindowStartedAt:start,queuedNotificationWindowEndedAt:start+47000,
+      queuedNotificationLookbackMs:60000,queuedLastNotificationAt:start,queuedDebounceWindowStartedAt:start});
+    if(mode==='throttle')s.sharedRateLimitUntil=start+50000;
+    if(mode==='earlier retry')mod.retainRetry(s,hold(1,5000));
+    if(mode==='overlap'){
+      s.needsAttentionScope={mode:'new-email-tickets',source:'EMAIL',createdFrom:iso(start-30000),createdTo:iso(start+8000)};
+      s.needsAttentionScopes=[s.needsAttentionScope];s.candidateAttentionFenceActive=true;
+    }
+    if(mode==='unavailable')s.queuedUnavailableRetryCount=1;
+    if(mode==='lifecycle')s.queuedLifecycleRecoveryRequested=true;
+    if(mode==='cooldown')s.cooldownUntil=start+50000;
+    const next=f.engine.finishCurrent(s,start);
+    if(mode==='cooldown'){
+      assert(s.pending&&!s.queuedPending);
+      assert.equal(next,start+50000);
+    }else{
+      assert(!s.pending&&s.queuedPending,mode);
+      if(mode==='earlier retry')assert.equal(next,start+5000);
+      if(mode==='throttle')assert.equal(next,start+50000);
+    }
+    assert.equal(f.calls.length,0);
+  }
+});
+test('rolling arrivals dispatch 80 distinct synthetic renewals once in groups of at most three',async()=>{
+  // Simulate both event streams. The only external behaviour modelled is
+  // ticket visibility and a successful callback after each busy interval.
+  const f=fixture();
+  const rows=Array.from({length:80},(_,i)=>row(i+1,start+6000+
+    Math.floor(i/4)*125000+[0,5500,17000,28000][i%4]));
+  const arrivals=rows.map((r,i)=>r.created+(i%2?4000:-6000));
+  const open=new Set(rows.map(r=>r.id)),sent=new Set();
+  const visible=()=>rows.filter(r=>open.has(r.id)&&r.created<=f.now);
+  f.config.queueReader={fetch:async req=>new URL(req.url).pathname==='/queue'?
+    Response.json({status:'complete',rows:visible().reverse()}):
+    Response.json({status:'complete',marker:'absent',noNotes:true})};
+  f.engine.deps.agent.getRunDiagnostics=async()=>({status:'in_progress',httpStatus:200});
+  let incoming=0,run=null,steps=0;
+  for(;steps<600;steps++){
+    const next=Math.min(arrivals[incoming]??Infinity,run?.end??Infinity,f.alarms.at(-1)??Infinity);
+    if(!Number.isFinite(next))break;
+    f.at(Math.max(next,f.now));
+    if(next===arrivals[incoming]){
+      await f.accept('arrival-'+(++incoming));
+    }else if(run&&next===run.end){
+      for(const ticket of run.tickets)assert(open.delete(ticket.id));
+      const ack=await f.engine.reportResult({status:'complete',triggerId:run.id,attempt:1});
+      assert.equal(ack.status,'complete');
+      run=null;
+    }else{
+      f.alarms.length=0;
+      const before=f.calls.length;
+      await f.wake(f.now);
+      if(f.calls.length===before)continue;
+      assert.equal(run,null,'overlapping Agent starts');
+      assert.equal(f.calls.length,before+1);
+      const [id,scope,attempt]=f.calls.at(-1);
+      const tickets=visible().filter(r=>iso(r.created)>=scope.createdFrom&&iso(r.created)<scope.createdTo);
+      assert.equal(attempt,1);
+      assert(tickets.length>0&&tickets.length<=3,'unexpected window size '+tickets.length);
+      for(const ticket of tickets){
+        assert(!sent.has(ticket.id));sent.add(ticket.id);
+      }
+      run={id,tickets,end:f.now+[121000,117000,138000,122000][before%4]};
+    }
+  }
+  assert(steps<600);
+  assert.equal(incoming,80);
+  assert.equal(run,null);
+  assert.equal(sent.size,80);
+  assert.equal(open.size,0);
+  assert.equal(f.state.attentionBlockedWindow,null);
+  assert(!f.state.pending&&!f.state.queuedPending&&!mod.heldRetries(f.state).length);
+  assert.equal(f.state.needsAttentionCount,0);
+});
 test('a retained interval that staff cleared stays empty without lookback or a start',async()=>{
   const f=fixture(),rows=Array.from({length:7},(_,i)=>row(i+1,start-40000+i*1000));
   f.replies.push(rows,rows.slice(0,3));

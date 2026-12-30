@@ -1274,6 +1274,10 @@ function normalizedReconciliationHold(value) {
     scope,
     emptyTargetedRecoveryPending: value.emptyTargetedRecoveryPending !== false,
     queueCheckOnly: value.queueCheckOnly === true && dispatchAttempt === 0,
+    ...(value.burstRemainder === true && dispatchAttempt === 0 && retryCount === 0 &&
+      value.emptyTargetedRecoveryPending === true && value.queueCheckOnly === false &&
+      notificationLookbackMs === 0 && notificationWindowStartedAt === Date.parse(createdFrom) &&
+      notificationWindowEndedAt === Date.parse(createdTo) ? { burstRemainder: true } : {}),
     notificationWindowStartedAt,
     notificationWindowEndedAt,
     notificationLookbackMs,
@@ -2775,8 +2779,22 @@ function queuedOverlapsDeferredWork(state, config) {
     .some((scope) => targetedScopesOverlap(scope, queuedScope));
 }
 __name(queuedOverlapsDeferredWork, "queuedOverlapsDeferredWork");
+// A saved burst remainder is still waiting for its first dispatch. If a
+// later lookback overlaps it, keep both ranges intact until it takes its
+// turn. Parking the prefix here would make the remainder overlap its own
+// quarantine and prevent it from being divided again.
+function queuedOverlapsFreshRemainder(state, config) {
+  if (!config.burstLimit || !state.queuedPending || state.queuedUnavailableRetryCount) return false;
+  const queued = queuedEmailScope(state, config);
+  return queued !== null && heldRetries(state).some(hold =>
+    hold.burstRemainder === true && hold.dispatchAttempt === 0 && hold.retryCount === 0 &&
+    !hold.queueCheckOnly && !hold.scope.targetTicketNumbers && hold.scope.replayOfEventId === undefined &&
+    !state.runWriteLeases.some(lease => lease.triggerId === hold.triggerId) &&
+    targetedScopesOverlap(hold.scope, queued));
+}
 function refreshQueuedAttentionBlock(state, config, now = Date.now()) {
   if (!attentionFenceIsActive(state, config) || !state.queuedPending) return;
+  if (queuedOverlapsFreshRemainder(state, config)) return;
   if (queuedOverlapsAttention(state, config)) {
     if (isolateAttentionTail(state, config, now, true)) return;
     parkQueuedAttentionWindow(state);
@@ -3342,6 +3360,7 @@ __name(nextScheduledAt, "nextScheduledAt");
 function canPromoteQueuedDispatch(state, now, config) {
   if (!state.queuedPending || state.queuedBlockedByAttention && state.attentionBlockedWindow === null) return false;
   if (sharedRateLimitActive(state, now)) return false;
+  if (queuedOverlapsFreshRemainder(state, config)) return false;
   if (queuedOverlapsAttention(state, config)) {
     if (!isolateAttentionTail(state, config, now, true)) {
       parkQueuedAttentionWindow(state);
@@ -3357,6 +3376,19 @@ function promoteQueuedDispatchSafely(state, now, config) {
   return canPromoteQueuedDispatch(state, now, config) && promoteQueuedDispatch(state, now, config);
 }
 __name(promoteQueuedDispatchSafely, "promoteQueuedDispatchSafely");
+// When a run finishes just before ingestion is due, reserve the older
+// ordinary queue first. Otherwise a new notification can overtake it and
+// its lookback can cause the earlier tickets to be parked. Never reserve
+// ahead of a due retry or a protected range. Promotion keeps the due time.
+function canReserveIngestingMail(state, config) {
+  if (!config.burstLimit || !config.fastTargetedModeEnabled ||
+      state.queuedReason !== "new_message" || state.queuedNotificationWindowStartedAt === null ||
+      state.queuedUnavailableRetryCount || state.queuedLifecycleRecoveryRequested ||
+      state.queuedBlockedByAttention || queuedOverlapsAttention(state, config) ||
+      queuedOverlapsDeferredWork(state, config)) return false;
+  return state.queuedDueAt < (state.reconciliationHold?.dueAt ?? Infinity) &&
+    state.queuedDueAt < (state.unavailableRetryWindow?.dueAt ?? Infinity);
+}
 function promoteUnavailableRetryDispatchSafely(state, now, config) {
   if (sharedRateLimitActive(state, now)) return false;
   return promoteUnavailableRetryDispatch(state, now, config);
@@ -4420,7 +4452,7 @@ function partitionFreshEmail(state,config,scope,matching,now) {
   const sequence = state.triggerSequence;
   Object.assign(suffix,{triggerId:nextPendingTriggerId(state),scope:{...scope,createdFrom:boundary},
     notificationWindowStartedAt:cut,notificationWindowEndedAt:to,notificationLookbackMs:0,
-    queueCheckOnly:false,emptyTargetedRecoveryPending:true,dueAt:now});
+    queueCheckOnly:false,emptyTargetedRecoveryPending:true,burstRemainder:true,dueAt:now});
   if (!retainRetry(state,suffix)) {
     state.triggerSequence=sequence;
     return false;
@@ -6002,7 +6034,8 @@ var CoordinatorEngine = class {
       promoteUnavailableRetryDispatchSafely(state, now, this.deps.config);
     } else if (state.reconciliationHold !== null && state.reconciliationHold.dueAt <= now) {
       promoteReconciliationHold(state, now);
-    } else if (state.queuedPending && (state.queuedDueAt === null || state.queuedDueAt <= now)) {
+    } else if (state.queuedPending && (state.queuedDueAt === null || state.queuedDueAt <= now ||
+        canReserveIngestingMail(state, this.deps.config))) {
       if (!promoteQueuedDispatchSafely(state, now, this.deps.config)) {
         return nextScheduledAt(state, now, this.deps.config);
       }
