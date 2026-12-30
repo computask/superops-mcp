@@ -66,6 +66,24 @@ describe("private queue reader", () => {
     ]) expect(queueRows(invalid)).toBeUndefined();
   });
 
+  it("keeps the inventory available when SuperOps omits zero seconds on an exact minute", () => {
+    const exactMinute = {...row, createdTime:"2026-01-01T07:25", updatedTime:"2026-01-01T07:25",
+      technician:null, firstResponseTime:null};
+    const project = (ticket: unknown) => queueRows({tickets:[exactMinute, ticket], listInfo:{...info, totalCount:2}}, true);
+    const second = {...exactMinute, ticketId:"123", displayId:123, createdTime:"2026-01-01T07:24Z",
+      updatedTime:"2026-01-01T07:24:00.001Z"};
+    const rows = project(second);
+    const at = Date.parse("2026-01-01T07:25:00.000Z");
+    expect(rows).toHaveLength(2);
+    expect(rows?.[0]).toMatchObject({created:at, updated:at, untouched:true});
+    expect(rows?.[1]).toMatchObject({created:at-60000, updated:at-59999});
+    expect(rows?.[1]).not.toHaveProperty("untouched");
+    for (const bad of ["2026-02-30T07:25","2026-01-01T07","2026-01-01T24:00","2026-01-01T07:60",
+      "2026-01-01T07:25.0","2026-01-01T07:25+01:00","2026-01-01T07:25:"]) {
+      expect(project({...second, createdTime:bad})).toBeUndefined();
+    }
+  });
+
   it("only flags unchanged, unassigned and unanswered mail when both run guards are enforced", async () => {
     const fresh = {...row, updatedTime: row.createdTime, technician: null, firstResponseTime: null};
     const project = (ticket: unknown, enabled = true) => queueRows({...result, tickets: [ticket]}, enabled)?.[0];

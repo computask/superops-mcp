@@ -1,5 +1,29 @@
 # SuperOps MCP Execution Safety Verification
 
+## Automated email evidence during a burst — 30 December 2026
+
+The private API agent, email trigger and evidence tool now specify one
+immutable ticket ID per evidence call, in the frozen query order. Preserve the
+same trigger and attempt. The combined eligibility, action review and result
+accounting still cover the original window. The connector continues to accept
+up to ten IDs for other workflows. The scheduled full-queue policy is separate.
+
+An isolated replay used 80 synthetic IDs in 27 windows, with three upstream
+reads per ticket. When every read needed one receipt poll, grouping the IDs
+into trios returned 54 complete results and 26 budget stops on the first pass.
+Calling the same tool separately for each ID returned all 80 on the first pass
+with 19 subrequests per call. Three polls per read used 31 subrequests and
+also returned all 80. Each successful scenario had 240 unique upstream reads
+without resubmission. The simulated transport had no wall-clock queue delay.
+These figures measure evidence retrieval only. They cannot establish live
+latency, agent behaviour or a successful ticket update.
+
+The journal regression exercises one three-ticket window and three polls
+per read. Run `node scripts/check-triage-contract.mjs` to check the three
+instruction sources. Verify the published private agent separately and
+compare its enabled API channel with the trigger URL. Never replay an old
+window to test a new instruction.
+
 ## Private notes and staged closure — 30 December 2026
 
 If the execution budget ran out after submitting a private note, one recovery

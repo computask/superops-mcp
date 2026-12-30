@@ -10351,7 +10351,7 @@ export function getTicketsTools(): DomainTools {
       {
         name: "superops_tickets_triage_evidence_recover",
         description:
-          "Read-only bounded batch recovery for up to 10 immutable ticket IDs. Returns sanitised canonical evidence per ticket and explicit unavailable/error results; it never returns attachment bodies.",
+          "Read-only evidence recovery. For automated email triage, read exactly one immutable ticket ID per call, sequentially in frozen order. Other callers can request up to 10 IDs. Returns sanitised evidence or explicit errors per ticket, without attachment bodies.",
         inputSchema: {
           type: "object",
           properties: {
@@ -10361,7 +10361,7 @@ export function getTicketsTools(): DomainTools {
               maxItems: 10,
               uniqueItems: true,
               items: { type: "string" },
-              description: "Immutable internal SuperOps ticket IDs in fixed order.",
+              description: "Immutable internal SuperOps ticket IDs in fixed order. For automated email triage, pass a single ID in this array.",
             },
             includeDescription: { type: "boolean", default: true },
             includeNotes: { type: "boolean", default: true },

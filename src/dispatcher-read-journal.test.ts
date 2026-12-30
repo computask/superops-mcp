@@ -136,13 +136,17 @@ describe("durable dispatcher read receipts", () => {
     expect(records(ns)).toHaveLength(4);
     expect(records(ns).every(r=>r.generation===1&&r.delivered)).toBe(true);
   });
-  it("finishes a four-ticket evidence batch across fresh 45-call budgets without restarting completed upstream reads", async()=>{
-    vi.useFakeTimers();vi.setSystemTime(START);
+  function evidenceFixture(queued = false) {
     const ns=namespace(), receipts=new Map<string,unknown>(), postCounts=new Map<string,number>();
+    const polls = new Map<string, number>();
     const ids=["900000000000001","900000000000002","900000000000003","900000000000004"];
     vi.stubGlobal("fetch",vi.fn(async(url:string,init?:RequestInit)=>{
       if(init?.method!=="POST") {
         const requestId=url.split('/').at(-1)!;
+        const count = (polls.get(requestId) ?? 0) + 1;
+        polls.set(requestId, count);
+        if (queued && count < 3) return Response.json({requestId, source:"superops-mcp", status:"running"},
+          {headers:{"Retry-After":"0"}});
         return Response.json({requestId,source:"superops-mcp",status:"succeeded",httpStatus:200,response:receipts.get(requestId)});
       }
       const body=String(init.body),{query,variables}=JSON.parse(body),id=variables.input.ticketId;
@@ -152,11 +156,46 @@ describe("durable dispatcher read receipts", () => {
         {getTicket:{ticketId:id,displayId:String(90101+ids.indexOf(id)),status:"New Calls",source:"EMAIL",client:null,
           updatedTime:new Date(START).toISOString(),createdTime:new Date(START).toISOString()}};
       const requestId=crypto.randomUUID();receipts.set(requestId,{data});
+      if (queued) return Response.json({requestId, source:"superops-mcp", status:"queued"}, {status:202,
+        headers:{"X-Dispatcher-Request-Id":requestId,"X-Dispatcher-Status":"queued","Retry-After":"0"}});
       return Response.json({data},{headers:{"X-Dispatcher-Request-Id":requestId,"X-Dispatcher-Status":"succeeded"}});
     }));
     const env={TRIAGE_RUN_WRITE_GUARD_ENABLED:"true",TRIAGE_RUN_START_GUARD_ENABLED:"true",TRIAGE_RUN_COORDINATOR:{
       idFromName:(name:string)=>name,get:()=>({fetch:async()=>Response.json({protocol:"triage-run-start-v1",allowed:true,
         expiresAt:START+300000,subsetProtocol:"triage-subset-operations-v1",settledTicketNumbers:[]})})}};
+    return {ns, postCounts, polls, ids, env};
+  }
+  it("collects a three-ticket email window on one attempt even with three receipt polls for every read", async () => {
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(START);
+    const {ns, postCounts, polls, ids, env} = evidenceFixture(true);
+    const server = createMcpServer(), client = new Client({name:"email-evidence-harness", version:"1"});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    try {
+      const triageCapture = {triggerId:"triage-92-00000000-0000-4000-8000-000000000092", attempt:1};
+      for (const ticketId of ids.slice(0,3)) {
+        const result = await runWithTriageLeaseEnvironment(env, () => call(ns,"synthetic-reader",true,"outer", () =>
+          runWithExecutionConfig({SUPEROPS_EXECUTION_REQUEST_TIMEOUT_MS:"5000"}, () => client.callTool({
+            name:"superops_tickets_triage_evidence_recover",
+            arguments:{ticketIds:[ticketId], includeDescription:false, includeNotes:true, includeConversations:true,
+              attachments:"none", triageCapture}
+          })))) as {content:Array<{text:string}>};
+        const data = JSON.parse(result.content[0].text);
+        expect(data).toMatchObject({complete:true, requestedCount:1, recoveredCount:1, results:[{ok:true,ticketId}]});
+        expect(data.mcpExecution.subrequestsUsed).toBeLessThan(37);
+      }
+    } finally { await client.close(); await server.close(); }
+    expect(postCounts.size).toBe(9);
+    expect([...postCounts.values()].every(n => n === 1)).toBe(true);
+    expect(polls.size).toBe(9);
+    expect([...polls.values()].every(n => n === 3)).toBe(true);
+    expect(records(ns).every(r => r.delivered && r.generation === 1)).toBe(true);
+  });
+  it("finishes a four-ticket evidence batch across fresh 45-call budgets without restarting completed upstream reads", async()=>{
+    vi.useFakeTimers();vi.setSystemTime(START);
+    const {ns, postCounts, ids, env} = evidenceFixture();
     const progress:number[]=[];
     for(let attempt=1;attempt<=4;attempt++) {
       const server=createMcpServer(),client=new Client({name:"evidence-budget-harness",version:"1"});

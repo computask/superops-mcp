@@ -10,6 +10,9 @@ The queue read asks for the first 100 New Calls records. It requires a complete
 single page with a matching total, validates identity and status, and projects
 only EMAIL IDs, numbers and timestamps. Missing fields, unexpected timestamps,
 duplicate identities, a further page or a failed request cannot prove absence.
+SuperOps can omit zero seconds from a timestamp on an exact minute. The
+reader treats HH:mm as HH:mm:00 in UTC for both creation and revision checks.
+It still rejects invalid calendar dates, times and unsupported offsets.
 The individual marker read checks private TRIAGE SUMMARY headings using the
 canonical text helper. No note text leaves this service. Normal private
 GraphQL diagnostics retain the existing access and expiry controls.
