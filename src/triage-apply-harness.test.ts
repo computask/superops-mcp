@@ -2177,6 +2177,79 @@ describe("deterministic end-to-end apply-triage harness", () => {
     expect(harness.history.count("superops.write.note")).toBe(0);
   });
 
+  it.each(["unchanged", "status", "classification", "missing", "rejected close"])(
+    "checks a staged ambiguous note against the pre-close state (%s)", async scenario => {
+      const harness = new TriageHarness("staged-ambiguous-note-" + scenario.replace(" ", "-"), {
+        statusFault: scenario === "rejected close" ? "graphqlReject" : undefined,
+        noteVisibilityMisses: scenario === "missing" ? Infinity : 0,
+        noteChangesUpdatedTime: scenario !== "missing",
+      });
+      const originalMutate = SuperOpsClient.prototype.mutate;
+      const spy = vi.spyOn(SuperOpsClient.prototype, "mutate").mockImplementation(
+        async function(this: SuperOpsClient, mutation, variables) {
+          const response = await originalMutate.call(this, mutation, variables);
+          if (mutation.includes("createTicketNote")) {
+            const execution = getExecutionState();
+            if (!execution) throw new Error("Expected the active execution context");
+            throw new ExecutionBudgetExceededError(execution, 1);
+          }
+          return response;
+        });
+      try {
+        await harness.invoke();
+        const pending = await harness.record();
+        expect(pending.itemStates[TICKET_NUMBER].stage).toBe("NoteWriteAmbiguous");
+        expect(harness.history.count("superops.write.note")).toBe(1);
+        expect(harness.history.count("superops.write.status")).toBe(0);
+        if (scenario === "status") harness.superops.ticket.status = "Worked on";
+        if (scenario === "classification") harness.superops.ticket.cause = "User Request";
+        const done = await harness.resumeUntilTerminal(12);
+        const result = itemResult(done);
+        expect(harness.history.count("superops.write.classification")).toBe(1);
+        expect(harness.history.count("superops.write.note")).toBe(1);
+        expect(harness.history.count("superops.write.status")).toBe(
+          scenario === "unchanged" || scenario === "rejected close" ? 1 : 0);
+        if (scenario === "unchanged") {
+          expect(done.state).toBe("Completed");
+          expect(result).toMatchObject({finalOutcome: "Resolved", verified: true,
+            finalVerificationState: "Verified", suppressCloseNotificationIncluded: true});
+          expect(harness.superops.ticket.status).toBe("Resolved");
+        } else {
+          expect(done.state).toBe("CompletedWithFailures");
+          expect(result.verified).not.toBe(true);
+          expect(harness.superops.ticket.status).not.toBe("Resolved");
+        }
+        harness.assertGlobalInvariants(done);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  );
+
+  it("fails safely on an unavailable final note read after status reconciliation", async () => {
+    const harness = new TriageHarness("status-verified-final-note");
+    await harness.seedCheckpoint("StatusWriteSucceeded");
+    const originalQuery = SuperOpsClient.prototype.query;
+    let noteReads = 0;
+    const spy = vi.spyOn(SuperOpsClient.prototype, "query").mockImplementation(
+      async function(this: SuperOpsClient, query, variables) {
+        if (query.includes("getTicketNoteList") && ++noteReads >= 2) throw new Error("final note read unavailable");
+        return originalQuery.call(this, query, variables);
+      });
+    try {
+      const terminal = await harness.resumeUntilTerminal();
+      expect(noteReads).toBeGreaterThanOrEqual(2);
+      expect(terminal.state).toBe("CompletedWithFailures");
+      expect(itemResult(terminal)).toMatchObject({ finalOutcome: "Failed", failureStage: "finalVerification",
+        terminalReason: "FinalNoteVerificationUnavailable", partialWrite: true, replaySafe: false });
+      expect(harness.history.count("superops.read.ticket")).toBe(1);
+      expect(harness.history.kinds("superops.write.")).toEqual([]);
+      harness.assertGlobalInvariants(terminal);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("never replays an ambiguous private-note create without server-enforced idempotency", async () => {
     const harness = new TriageHarness("private-note-no-idempotency", {
       classified: true,

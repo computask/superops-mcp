@@ -1,5 +1,21 @@
 # SuperOps MCP Execution Safety Verification
 
+## Private notes and staged closure — 30 December 2026
+
+If the execution budget ran out after submitting a private note, one recovery
+path compared the ticket with its eventual resolved status. At that point
+only the classification and note should have been present. The corrected
+path checks the original ticket identity, the verified classification, the
+pre-close baseline and the exact private note. It settles the receipt and
+continues from `NoteVerified` with the ordinary pre-close concurrency check,
+notification suppression and final verification. An absent note is never
+resubmitted. A staff change or a missing baseline blocks the close.
+
+A later read or close failure keeps its own outcome. A settled earlier step
+cannot turn that failure into a generic ambiguous write. Tests cover an
+interrupted note, a missing note, changed fields, a staff status change, a
+rejected close and a failed final note read.
+
 ## Longer continuation chains — 30 December 2026
 
 Two separate operations encountered a gateway failure on their seventh

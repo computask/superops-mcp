@@ -2234,7 +2234,14 @@ function applyItemCheckpoint(
   if (current.lease?.leaseId !== params.leaseId) {
     throw new Error(`Operation item lease mismatch: ${params.itemKey}`);
   }
-  assertCheckpointTransition(current.stage, params.patch.stage);
+  // Only the leased adapter can confirm the private note after a lost
+  // acknowledgement. The general transition graph still forbids skipping
+  // directly to a close or resubmitting the note.
+  const verifiedNote = current.stage === "NoteWriteAmbiguous" && current.mutationType === "note" &&
+    current.writeAttempted && current.preMutationState && params.patch.stage === "NoteVerified" &&
+    params.patch.mutationType === "note" && params.patch.verificationState === "Verified" &&
+    params.patch.observedMutationResult === "VerifiedApplied";
+  if (!verifiedNote) assertCheckpointTransition(current.stage, params.patch.stage);
   if (current.writeAttempted && params.patch.writeAttempted === false) {
     throw new Error(`Operation item writeAttempted cannot be reset: ${params.itemKey}`);
   }

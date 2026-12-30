@@ -8321,7 +8321,12 @@ function reconciliationActionForMutation(
   action: TriagePlanAction,
   mutationType: DurableMutationType
 ): TriagePlanAction {
-  if (mutationType === "classification") return stagedResolveClassificationAction(action);
+  // During a staged resolve the note precedes the close. Its checkpoint
+  // requires the saved classification and unchanged pre-close status.
+  // Treat status changes as unrelated until a status mutation actually starts.
+  if (mutationType === "classification" || (mutationType === "note" && action.action === "resolve")) {
+    return stagedResolveClassificationAction(action);
+  }
   if (mutationType === "status" || mutationType === "resolveFallback") {
     return {
       ...action,
@@ -8464,7 +8469,7 @@ function noteReconciliationSafety(params: {
   const observation = reconciliationObservation(stateAction, params.ticket, params.item);
   const targetMismatch = params.action.action === "addNote"
     ? []
-    : verifyFinalTargetState(params.action, params.ticket).mismatches;
+    : verifyFinalTargetState(stateAction, params.ticket).mismatches;
   if (targetMismatch.length > 0) {
     return {
       safe: false,
@@ -8602,7 +8607,8 @@ async function ambiguityCheckedTriageResult(params: {
     result.finalVerificationState = "Verified";
     result.partialWrite = false;
     result.reconciliationDisposition = "VerifiedSuccess";
-    result.observedRequestedEffects = requestedReadbackFields(stageAction);
+    result.observedRequestedEffects = [...requestedReadbackFields(stageAction),
+      ...(mutationType === "note" ? ["privateNoteFingerprint"] : [])];
     result.missingRequestedEffects = [];
     result.conflictingEffects = [];
     result.replaySafe = false;
@@ -8624,8 +8630,8 @@ async function ambiguityCheckedTriageResult(params: {
       return { result, stage: successStage };
     }
     if (action.action === "resolve") {
-      const resumeStage: OperationItemState["stage"] = mutationType === "classification"
-        ? "ClassificationVerified"
+      const resumeStage: OperationItemState["stage"] = mutationType === "note"
+        ? "NoteVerified"
         : mutationType === "status" || mutationType === "resolveFallback"
           ? "StatusVerified"
           : "ClassificationVerified";
@@ -8642,6 +8648,10 @@ async function ambiguityCheckedTriageResult(params: {
         allowWriteWithoutVerifiedContent: applyParams.allowWriteWithoutVerifiedContent ?? false,
         optionFieldsProvider: params.optionFieldsProvider,
         resumeStage,
+        // Keep the fresh immutable-ID read as the pre-close baseline or
+        // the already-closed ticket to verify. Pending closes still require
+        // an independent pre-status read. Final note verification still runs.
+        prefetchedTicket: mutationType === "note" || mutationType === "status" ? ticket : undefined,
         resumeUpdatedTimeExpectation: ticket.updatedTime,
         resumeWriteAttempted: true,
         resumeWriteMayHaveSucceeded: true,
@@ -8653,6 +8663,22 @@ async function ambiguityCheckedTriageResult(params: {
         afterConclusiveRejection: params.afterConclusiveRejection,
         afterVerification: params.afterVerification,
       });
+      if (mutationType === "note") {
+        // A later close may itself be rejected, delayed or ambiguous. Keep
+        // that outcome independent from the now-settled note ambiguity.
+        continued.noteDeduped = true;
+        continued.noteDedupeChecked = true;
+        continued.noteVerifiedAfterDelay = true;
+        continued.noteWriteOutcome = result.noteWriteOutcome;
+        continued.noteVerificationAttempts = result.noteVerificationAttempts;
+      }
+      if (!continued.verified && (mutationType === "note" || mutationType === "status")) {
+        // A failure of a subsequent step cannot undo the verification just
+        // checkpointed or turn it back into a generic ambiguous write.
+        continued.partialWrite = true;
+        continued.replaySafe = false;
+        return { result: continued };
+      }
       mergeRecoveryDiagnostics(continued, result);
       if (continued.verified) {
         continued.reconciliationDisposition = "VerifiedSuccess";
@@ -8826,7 +8852,7 @@ async function ambiguityCheckedTriageResult(params: {
       noteDeduped: boolean;
       noteWriteOutcome: string;
       attempts: number;
-    }): Promise<{ result: ApplyTriagePlanResult; stage: OperationItemState["stage"] }> => {
+    }): Promise<{ result: ApplyTriagePlanResult; stage?: OperationItemState["stage"] }> => {
       const safety = noteReconciliationSafety({
         action,
         ticket: noteResult.ticket,
@@ -8870,9 +8896,13 @@ async function ambiguityCheckedTriageResult(params: {
       result.initialNoteVerificationObserved = false;
       result.noteVerificationAttempts = noteResult.attempts;
       result.noteVerifiedAfterDelay = true;
-      result.finalOutcome = action.action === "resolve"
-        ? "Resolved"
-        : action.action === "leave" ? "Left" : "Updated";
+      if (action.action === "resolve") {
+        // The approved private note was observed. Settle the receipt, then
+        // resume the status-only step and verify the whole ticket and note.
+        // The existence of a note alone cannot prove resolution.
+        return completeObservedTarget(result, noteResult.ticket);
+      }
+      result.finalOutcome = action.action === "leave" ? "Left" : "Updated";
       result.writeAttempted = true;
       result.writeMayHaveSucceeded = true;
       result.verified = true;
