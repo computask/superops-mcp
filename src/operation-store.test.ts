@@ -2204,6 +2204,153 @@ describe("operation store", () => {
     expect(batches).toHaveLength(1);
   });
 
+  function handoffFixture(options: {
+    failAlarm?: boolean;
+    rejectWorkflow?: boolean;
+    updateDuringCreation?: (record: OperationLedgerRecord) => OperationLedgerRecord;
+  } = {}) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-18T00:08:00.000Z"));
+    const key = "op:chain";
+    const values = new Map<string, unknown>();
+    const alarms: number[] = [];
+    const batches: Array<Array<{ id: string; params: Record<string, unknown> }>> = [];
+    const ledger = new SuperOpsOperationLedger({ storage: {
+      get: async <T = unknown>(name: string) => values.get(name) as T | undefined,
+      put: async (name: string, value: unknown) => { values.set(name, value); },
+      delete: async (name: string) => values.delete(name),
+      list: async <T = unknown>(options?: {prefix?: string}) =>
+        new Map([...values].filter(([name]) => name.startsWith(options?.prefix ?? ""))) as Map<string, T>,
+      setAlarm: async (time: number | Date) => {
+        if (options.failAlarm && alarms.length === 0) {
+          alarms.push(-1);
+          throw new Error("alarm unavailable");
+        }
+        alarms.push(Number(time));
+      },
+    } }, {
+      SUPEROPS_CONTINUATION_ENABLED: "true", SUPEROPS_DURABLE_RETRY_ENABLED: "true",
+      SUPEROPS_EXECUTION_MAX_SCHEDULING_ATTEMPTS: "1",
+      SUPEROPS_CONTINUATION_WORKFLOW: { createBatch: async (batch) => {
+        batches.push(batch);
+        if (options.updateDuringCreation) values.set(key, options.updateDuringCreation(values.get(key) as OperationLedgerRecord));
+        return options.rejectWorkflow ? [] : batch.map(({id}) => ({id}));
+      } },
+    });
+    const original = record({ operationId: "chain", maxOperationLifetimeAt: "2026-07-18T01:00:00.000Z",
+      wakeAttemptCount: 3, wakeDeliveryCount: 2, continuationCount: 3, totalSchedulingAttemptCount: 3,
+      continuationMechanism: "workflow", workflowId: "wf-before", continuationInstanceId: "wf-before",
+      operationRequest: { expectedCandidateTicketNumbers: ["57400", "57401"], actions: [], batchId: "chain" } });
+    original.itemStates["57401"] = { ...original.itemStates["57401"], stage: "NoteDedupeChecked",
+      writeAttempted: true, writeMayHaveSucceeded: true, partialWrite: true };
+    values.set(key, original);
+    const load = () => values.get(key) as OperationLedgerRecord;
+    const next = "2026-07-18T00:08:05.000Z";
+    const schedule = async (nextEligibleTime = next) => {
+      const response = await ledger.fetch(new Request("https://operation.local/operations/chain/schedule-continuation", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({operationId: "chain", ownerHash: original.ownerHash,
+          nextEligibleTime, reason: "DispatcherReadPending"}),
+      }));
+      expect(response.status).toBe(200);
+      return await response.json() as OperationLedgerRecord;
+    };
+    return {values, key, ledger, load, schedule, next, alarms, batches, original};
+  }
+
+  it("hands off the same due Workflow every fourth wake without replay or spending watchdog credits", async () => {
+    const {ledger, load, schedule, next, alarms, batches, original} = handoffFixture();
+    const pending = await schedule();
+    expect(pending).toMatchObject({ state: "Rescheduled", continuationCount: 4, continuationMechanism: "ledger_alarm",
+      schedulingSucceeded: true, totalSchedulingAttemptCount: 3, currentSchedulingAttemptCount: 0, nextEligibleTime: next });
+    expect(pending.workflowId).toBeUndefined();
+    expect(alarms).toContain(Date.parse(next));
+    expect((await schedule()).continuationInstanceId).toBe(pending.continuationInstanceId);
+    await ledger.alarm();
+    expect(batches).toHaveLength(0);
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    expect(batches).toEqual([[{ id: pending.continuationInstanceId, params: {
+      operationId: original.operationId, ownerHash: original.ownerHash, nextEligibleTime: next,
+      scheduleIdentity: pending.continuationInstanceId,
+    } }]]);
+    expect(load()).toMatchObject({ state: "Rescheduled", continuationMechanism: "workflow", schedulingSucceeded: true,
+      continuationCount: 4, workflowId: pending.continuationInstanceId, totalSchedulingAttemptCount: 4,
+      currentSchedulingAttemptCount: 1, itemStates: {"57401": {stage: "NoteDedupeChecked", partialWrite: true}} });
+    expect(load().watchdogWakeCount ?? 0).toBe(0);
+    await ledger.alarm();
+    await schedule();
+    expect(batches).toHaveLength(1);
+    await schedule("2026-07-18T00:08:10.000Z");
+    expect(load().continuationCount).toBe(5);
+    expect(batches).toHaveLength(2);
+  });
+
+  it("checks current state and leases before dispatching from the ledger alarm", async () => {
+    const {ledger, load, schedule, next, values, key, batches} = handoffFixture();
+    await schedule();
+    const stored = load();
+    stored.itemStates["57401"].lease = { leaseId: "lease", owner: "active",
+      expiresAt: "2026-07-18T00:08:25.000Z" };
+    values.set(key, stored);
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    expect(batches).toHaveLength(0);
+    values.set(key, {...load(), state: "Cancelled", cancelledAt: next});
+    vi.setSystemTime(new Date("2026-07-18T00:08:30.000Z"));
+    await ledger.alarm();
+    expect(batches).toHaveLength(0);
+  });
+
+  it("hands a long wait to a fresh Workflow without advancing the saved eligibility time", async () => {
+    const {schedule, next, ledger, batches, alarms} = handoffFixture();
+    const later = "2026-07-18T00:14:00.000Z";
+    await schedule(later);
+    expect(alarms.at(-1)).toBe(Date.parse(next));
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    expect(batches[0][0].params.nextEligibleTime).toBe(later);
+    expect(alarms.at(-1)).toBeGreaterThan(Date.parse(later));
+  });
+
+  it("retains a concurrent cancellation when creation returns", async () => {
+    const {schedule, next, ledger, load} = handoffFixture({updateDuringCreation: current =>
+      ({...current, state: "Cancelled", cancelledAt: new Date().toISOString()})});
+    await schedule();
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    expect(load().state).toBe("Cancelled");
+  });
+
+  it("retains concurrent delivery counts without scheduling the handoff twice", async () => {
+    const {schedule, next, ledger, load, batches} = handoffFixture({updateDuringCreation: current =>
+      ({...current, wakeDeliveryCount: 3, lastWakeSucceededAt: new Date().toISOString()})});
+    await schedule();
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    await ledger.alarm();
+    expect(load()).toMatchObject({wakeDeliveryCount: 3, lastWakeSucceededAt: next, continuationMechanism: "workflow",
+      totalSchedulingAttemptCount: 4, continuationCount: 4});
+    expect(batches).toHaveLength(1);
+  });
+
+  it("uses normal bounded creation if alarm registration fails", async () => {
+    const {schedule, batches} = handoffFixture({failAlarm:true});
+    await expect(schedule()).resolves.toMatchObject({continuationCount: 4, schedulingSucceeded: true,
+      continuationMechanism: "workflow", totalSchedulingAttemptCount: 4});
+    expect(batches).toHaveLength(1);
+  });
+
+  it("does not acknowledge an unconfirmed Workflow at a handoff", async () => {
+    const {schedule, ledger, load, next, batches} = handoffFixture({rejectWorkflow:true});
+    await schedule();
+    vi.setSystemTime(new Date(next));
+    await ledger.alarm();
+    expect(load()).toMatchObject({state: "CompletedWithFailures", schedulingSucceeded: false,
+      totalSchedulingAttemptCount: 4, itemStates: {"57401": {stage: "AmbiguousWriteUnresolved"} } });
+    expect(batches).toHaveLength(1);
+  });
+
   it("acknowledges an immediate budget-stop wake in the same durable scheduling request", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-18T00:08:00.000Z"));

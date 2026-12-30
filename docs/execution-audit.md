@@ -1,5 +1,26 @@
 # SuperOps MCP Execution Safety Verification
 
+## Longer continuation chains — 30 December 2026
+
+Two separate operations encountered a gateway failure on their seventh
+Workflow delivery. One then exhausted its creation attempts for the next
+Workflow with no matching instance. The logs did not establish a provider
+error code for the underlying cause. A different Workflow rejected a
+sub-second sleep as already past, then recovered through the stall watchdog.
+
+Every fourth continuation in a delivered triage chain now uses the ledger's
+existing alarm to start the next Workflow from an independent invocation.
+The alarm hands off the same operation, owner, schedule identity and eligibility
+time. It neither calls SuperOps nor counts as a watchdog retry. A short
+future sleep gets two seconds of registration headroom. Already-due work
+continues immediately. Longer waits remain in the Workflow.
+
+Synthetic checks cover duplicate requests and alarms, concurrent cancellation
+and delivery, active leases, long waits, unacknowledged creation, registration
+failure and preservation of the private note checkpoint. The original bounded
+creation attempts, operation lifetime, watchdog, verification and reconciliation
+rules still apply.
+
 ## Gateway errors during staged reads — 30 December 2026
 
 An intermittent gateway error before the dispatcher acknowledged a read
@@ -315,7 +336,7 @@ The repaired production path makes the complete fixed-candidate operation durabl
 | Complete durable operation before work | Public apply-triage persists all expected items and zero/initial results before it enters the real adapter; store failure returns no-write truth. | ticket store-failure and first-checkpoint tests |
 | Mutation checkpoints | Update, resolution, and note use acknowledged start/success stages; created note ID is checkpointed before later work. | ticket and mixed-fault tests |
 | Ambiguity and fallback | Possible-write state is monotonic. Accepted lost responses are reconciled by read-back without replay. Retry or fallback requires a durable, conclusive non-acceptance checkpoint; an unchanged read after a timeout, network failure, HTTP 5xx, or lost response is not proof of rejection. | accepted-resolution-lost-response, conclusive-rejection restart, and ambiguity tests |
-| Durable wait and Workflow accounting | Pinned Wrangler `4.111.0` Workflow binding uses `step.sleepUntil`; DO alarms are retention cleanup only. Every Workflow delivery creates a fresh execution-accounting context, and store, SuperOps, verification, scheduling, and `createBatch` calls use the central accounting path. | workflow, execution, client, and operation-store tests |
+| Durable wait and Workflow accounting | The Workflow binding uses `step.sleepUntil`. Ledger alarms handle retention, stalled wakes and periodic Workflow creation. Every Workflow delivery creates a fresh execution-accounting context. Store, SuperOps, verification, scheduling and `createBatch` calls use the central accounting path. | workflow, execution, client, and operation-store tests |
 | Retry ceilings | Continuation, durable attempt/duration/single-wait, scheduling, request, and lifetime ceilings terminalize honestly. | continuation and store tests |
 | Terminal retention | The configured retention duration restarts when an active operation first becomes terminal; creation-time expiry never erases newly terminal evidence. | memory and Durable Object operation-store tests |
 | Ledger safety | 500-item and 512-KiB limits, exact item coverage, shape/timestamp validation, forbidden-content scan, redacted compact results. | operation-store tests |
@@ -353,7 +374,7 @@ All MCP SuperOps traffic is submitted to the dispatcher `/graphql` endpoint, nev
 | Immediate continuation delivery | 1 self service-binding fetch | one delivery attempt by the scheduler; route rechecks token and ledger | Yes |
 | Schedule long wait | 1 Workflow `createBatch` | deterministic identity, at most 8 creation attempts with exponential backoff capped at 500 ms | Yes |
 | Workflow wake attempt | 3 DO calls + 1 service fetch before success accounting | repeated service failure: at most 8 Workflow step attempts (32 internal calls); successful attempt adds 3 DO calls, for at most 35 internal calls across the step | Yes |
-| Operation cleanup alarm | DO storage list/delete/put/setAlarm | no SuperOps or service-binding call; expires retained terminal records and terminalizes overdue active records | N/A |
+| Operation ledger alarm | DO storage and bounded Workflow creation | Expires retained terminal records, enforces lifetimes and hands off due scheduling or watchdog work. Only the Workflow can deliver to the continuation service. | N/A |
 
 The maximum normal counted calls in an MCP invocation are therefore 37 with the committed 45/8 configuration. The dedicated harness uses 37 for its initial invocation and 12 for each deliberately constrained continuation invocation, and checks each invocation against its own effective budget.
 

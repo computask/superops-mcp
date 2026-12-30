@@ -22,7 +22,7 @@ Official Cloudflare references used for this decision:
 | --- | --- | --- |
 | SQLite-backed Durable Object | Selected for the authoritative ledger | Strong per-operation state, owner checks, leases, compact status reads, and no reuse of OAuth KV. |
 | Cloudflare Workflows | Selected for delayed continuation | The pinned Wrangler `4.111.0` schema and runtime types support Workflow bindings, `WorkflowEntrypoint`, instance creation, and durable `step.sleepUntil`. |
-| Durable Object alarms | Retention cleanup only | Workflows are compatible, so alarms are not used for long waits. Their only production role is deletion of expired terminal records. |
+| Durable Object alarms | Retention, stalled operation recovery and bounded Workflow creation | The ledger can schedule the next Workflow from its own alarm on long delivery chains. Workflows still handle long waits and call the guarded delivery service. |
 | Service binding | Selected for immediate fresh-invocation and Workflow delivery | It calls the guarded internal continuation route; it is not an operation authority. |
 | Queues, KV, D1, R2 | Rejected for this scope | They add weaker locking or unnecessary operational surface for the current per-operation ledger. |
 

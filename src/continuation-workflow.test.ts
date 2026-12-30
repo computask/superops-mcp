@@ -95,7 +95,7 @@ function ownerScopedDurableNamespace() {
 
 function workflowStep(afterDo?: (name: string) => void) {
   return {
-    sleepUntil: vi.fn(async () => undefined),
+    sleepUntil: vi.fn(async (_name: string, _timestamp: Date | number) => undefined),
     do: vi.fn(async (
       name: string,
       configOrCallback: unknown,
@@ -225,6 +225,27 @@ describe("SuperOps continuation Workflow", () => {
     }, step)).resolves.toEqual({ operationId: initial.operationId, delivered: true });
 
     expect(step.sleepUntil).not.toHaveBeenCalled();
+    expect(service.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves time to register an almost-due wait before delivering a single checked wake", async () => {
+    const initial = { ...activeRecord(), operationId: "workflow-near-due" };
+    await runWithOperationStore({}, () => getOperationStore().put(initial));
+    const service = { fetch: vi.fn(async () => {
+      await completeWorkflowOperation(initial.operationId, initial.ownerHash);
+      return new Response(null, {status: 200});
+    }) };
+    const workflow = new SuperOpsContinuationWorkflow(undefined, {
+      SUPEROPS_CONTINUATION_SERVICE: service,
+      SUPEROPS_INTERNAL_CONTINUATION_TOKEN: "internal-token",
+    });
+    const step = workflowStep();
+    const start = Date.now();
+    const payload = {operationId: initial.operationId, ownerHash: initial.ownerHash,
+      nextEligibleTime: new Date(start + 650).toISOString(), scheduleIdentity: "wf-near-due"};
+    await workflow.run({payload, timestamp: new Date(), instanceId: "wf-near-due", workflowName: "test"}, step);
+    expect(step.sleepUntil).toHaveBeenCalledTimes(1);
+    expect(Number(vi.mocked(step.sleepUntil).mock.calls[0][1])).toBeGreaterThanOrEqual(start + 2000);
     expect(service.fetch).toHaveBeenCalledTimes(1);
   });
 

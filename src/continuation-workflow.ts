@@ -91,8 +91,13 @@ export class SuperOpsContinuationWorkflow extends WorkflowEntrypoint<
     // already passed. Cloudflare rejects sleepUntil() for past timestamps;
     // deliver immediately in that case instead of leaving the operation
     // stranded behind a repeatedly failing workflow instance.
-    if (nextEligibleAt > Date.now()) {
-      await step.sleepUntil("wait-until-next-eligible", nextEligibleAt);
+    const now = Date.now();
+    if (nextEligibleAt > now) {
+      // The platform can receive a sub-second target after it has already
+      // elapsed. Give short waits headroom without waking early or moving
+      // longer waits. On a replay a due wake still proceeds immediately.
+      const wakeAt = Math.max(nextEligibleAt, now + 2_000);
+      await step.sleepUntil("wait-until-next-eligible", wakeAt);
     }
     try {
       await step.do(

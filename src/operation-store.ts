@@ -268,7 +268,7 @@ export interface OperationLedgerRecord {
   currentLease?: OperationLease;
   workflowId?: string;
   /** Compact durable-wake metadata; no caller credentials or request content. */
-  continuationMechanism?: "workflow";
+  continuationMechanism?: "workflow" | "ledger_alarm";
   continuationInstanceId?: string;
   schedulingAttempted?: boolean;
   schedulingSucceeded?: boolean;
@@ -523,6 +523,9 @@ const OPERATION_STORE_RATE_LIMIT_BACKOFF_MS = [25, 75];
 const OPERATION_STORE_CONFLICT_MAX_ATTEMPTS = 5;
 const UNATTEMPTED_RUNNING_STALL_MS = 5 * 60 * 1000;
 const RESCHEDULED_STALL_GRACE_MS = 2 * 60 * 1000;
+// Bound successive Workflow -> service -> ledger -> Workflow dispatches.
+// The ledger can start the same next Workflow from an independent alarm.
+const WORKFLOW_HANDOFF_INTERVAL = 4;
 export const EMERGING_ISSUE_QUIET_PERIOD_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_EMERGING_ISSUE_TICKETS = 50;
 export const MAX_EMERGING_ISSUE_REPRESENTATIVES = 10;
@@ -3547,7 +3550,8 @@ export class SuperOpsOperationLedger {
       return Math.max(Date.parse(record.updatedAt) + RESCHEDULED_STALL_GRACE_MS, leaseExpiry + 1_000);
     }
     if (record.state !== "Rescheduled" || !record.nextEligibleTime ||
-        record.continuationMechanism !== "workflow" || record.schedulingSucceeded !== true) {
+        (record.continuationMechanism !== "workflow" && record.continuationMechanism !== "ledger_alarm") ||
+        record.schedulingSucceeded !== true) {
       return Number.NaN;
     }
     const eligibleAt = Date.parse(record.nextEligibleTime);
@@ -3560,7 +3564,9 @@ export class SuperOpsOperationLedger {
         undefined
       );
     return Math.max(
-      eligibleAt + RESCHEDULED_STALL_GRACE_MS,
+      record.continuationMechanism === "ledger_alarm"
+        ? Math.max(Math.min(eligibleAt, Date.parse(record.updatedAt) + 5_000), Date.parse(record.updatedAt) + 1_000)
+        : eligibleAt + RESCHEDULED_STALL_GRACE_MS,
       activeLeaseExpiry === undefined ? 0 : activeLeaseExpiry + 1_000
     );
   }
@@ -3646,7 +3652,7 @@ export class SuperOpsOperationLedger {
     });
   }
 
-  private async scheduleDurableWake(record: OperationLedgerRecord): Promise<OperationLedgerRecord> {
+  private async scheduleDurableWake(record: OperationLedgerRecord, fromAlarm = false): Promise<OperationLedgerRecord> {
     if (!record.nextEligibleTime) return record;
     const now = new Date().toISOString();
     const wakeAt = Date.parse(record.nextEligibleTime);
@@ -3668,10 +3674,31 @@ export class SuperOpsOperationLedger {
       nextEligibleTime: record.nextEligibleTime,
     })}`;
     if (
-      record.continuationMechanism === "workflow" &&
+      (record.continuationMechanism === "workflow" || (!fromAlarm && record.continuationMechanism === "ledger_alarm")) &&
       record.continuationInstanceId === scheduleIdentity &&
       record.schedulingSucceeded === true
     ) return record;
+
+    // A long operation must not create an unbounded chain of nested calls.
+    // At a periodic boundary park only the Workflow creation with the existing
+    // ledger alarm. No ticket access, new operation or watchdog credit here.
+    if (!fromAlarm && record.toolName === "superops_tickets_apply_triage_plan" &&
+        record.operationRequest && record.pendingItems.length && (record.wakeAttemptCount ?? 0) > 0 &&
+        record.continuationCount > 0 && record.continuationCount % WORKFLOW_HANDOFF_INTERVAL === 0 &&
+        typeof this.state.storage.setAlarm === "function") {
+      const handoff: OperationLedgerRecord = {
+        ...record, workflowId: undefined, continuationMechanism: "ledger_alarm",
+        continuationInstanceId: scheduleIdentity, schedulingAttempted: true,
+        schedulingSucceeded: true, schedulingError: undefined, currentSchedulingAttemptCount: 0,
+      };
+      try {
+        // Do not acknowledge a handoff unless its durable alarm is armed.
+        await this.setRecordAlarm(handoff);
+        return handoff;
+      } catch {
+        // Keep the original bounded creation path if alarm registration fails.
+      }
+    }
 
     // The retry ceiling applies to this distinct workflow-creation boundary,
     // not to the lifetime number of successful reschedules for the operation.
@@ -3769,7 +3796,42 @@ export class SuperOpsOperationLedger {
         const activeLease = Object.values(normalized.itemStates).some((item) => isLeaseActive(item.lease, now));
         if (!isTerminalOperation(normalized) && Number.isFinite(watchdogAt) &&
             watchdogAt <= Date.parse(now) && !activeLease) {
-          if ((normalized.watchdogWakeCount ?? 0) >= MAX_WATCHDOG_WAKE_COUNT) {
+          if (normalized.continuationMechanism === "ledger_alarm" && normalized.state === "Rescheduled") {
+            // Deliver only the original creation request. The Workflow owns
+            // long waits and still checks its saved eligibility time. Another
+            // delivery or a cancellation can interleave during createBatch.
+            const latest = await this.state.storage.get<OperationLedgerRecord>(key);
+            if (!latest || stableHash(latest) !== stableHash(record)) {
+              if (latest) await this.setRecordAlarm(latest);
+              continue;
+            }
+            const created = await this.scheduleDurableWake(normalized, true);
+            const current = await this.state.storage.get<OperationLedgerRecord>(key);
+            if (!current) continue;
+            if (stableHash(current) !== stableHash(record)) {
+              if (current.state !== "Rescheduled" || current.continuationMechanism !== "ledger_alarm" ||
+                  current.continuationInstanceId !== record.continuationInstanceId ||
+                  Object.values(current.itemStates).some((item) => isLeaseActive(item.lease, now))) {
+                await this.setRecordAlarm(current);
+                continue;
+              }
+              // Preserve concurrent delivery accounting from the preceding
+              // Workflow without replacing any item state or owner data.
+              if (created.schedulingSucceeded) {
+                normalized = { ...current, workflowId: created.workflowId, continuationMechanism: "workflow",
+                  currentSchedulingAttemptCount: created.currentSchedulingAttemptCount,
+                  totalSchedulingAttemptCount: created.totalSchedulingAttemptCount,
+                  schedulingAttemptCount: created.schedulingAttemptCount };
+              } else {
+                normalized = this.terminalizeSchedulingFailure({ ...current,
+                  currentSchedulingAttemptCount: created.currentSchedulingAttemptCount,
+                  totalSchedulingAttemptCount: created.totalSchedulingAttemptCount,
+                  schedulingAttemptCount: created.schedulingAttemptCount },
+                  created.schedulingError ?? "Workflow scheduling failed.", now);
+              }
+            } else normalized = created;
+            normalized = startTerminalRetention(record, normalized, now);
+          } else if ((normalized.watchdogWakeCount ?? 0) >= MAX_WATCHDOG_WAKE_COUNT) {
             normalized = startTerminalRetention(record, terminalizeContinuationFailureInRecord(
               normalized,
               {
@@ -3792,7 +3854,7 @@ export class SuperOpsOperationLedger {
               watchdogWakeCount: (normalized.watchdogWakeCount ?? 0) + 1,
               lastWatchdogWakeAt: now,
               updatedAt: now,
-            })), now);
+            }), true), now);
           }
         }
         if (isTerminalOperation(normalized)) {
@@ -3845,7 +3907,10 @@ export class SuperOpsOperationLedger {
       nextAlarmAt = Math.min(nextAlarmAt ?? graphqlCaptureExpiry, graphqlCaptureExpiry);
     }
     if (nextAlarmAt !== undefined && typeof this.state.storage.setAlarm === "function") {
-      await this.state.storage.setAlarm(nextAlarmAt);
+      // A concurrent request may have armed an earlier handoff during a
+      // Workflow call or retention sweep. Do not postpone it.
+      const armed = await this.state.storage.getAlarm?.();
+      if (armed == null || armed > nextAlarmAt) await this.state.storage.setAlarm(nextAlarmAt);
     }
   }
   async fetch(request: Request): Promise<Response> {
