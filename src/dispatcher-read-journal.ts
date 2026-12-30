@@ -248,7 +248,7 @@ export class DispatcherReadJournal {
 export class DispatcherReadSession {
   private terminalReceipt?: DispatcherReadCheckpoint;
   constructor(public record: DispatcherReadRecord, private readonly stub: {fetch(request: Request): Promise<Response>},
-    readonly refreshBeforeUse = false) {}
+    readonly refreshBeforeUse = false, readonly operationRead = false) {}
   private async save(action: string, patch: Record<string, unknown>): Promise<void> {
     this.record = await journalFetch(this.stub, action, {...this.record, history: undefined, ...patch}, true);
   }
@@ -306,5 +306,6 @@ export async function prepareDispatcherRead(body: string): Promise<DispatcherRea
     invocationId, automatic: scope.automatic, reuseDelivered: scope.reuseDelivered === true && scope.strictFresh !== true,
     renewal: scope.renewals?.find(grant => grant.ownerHash === ownerHash && grant.workflowHash === workflowHash && grant.payloadHash === payloadHash)}, false);
   if (value.ownerHash !== ownerHash || value.workflowHash !== workflowHash || value.payloadHash !== payloadHash) throw new DispatcherReadJournalError("response_identity_conflict");
-  return new DispatcherReadSession(value, stub, scope.strictFresh === true && value.invocationId !== invocationId);
+  const operationRead = scope.strictFresh === true && scope.automatic === true;
+  return new DispatcherReadSession(value, stub, scope.strictFresh === true && value.invocationId !== invocationId, operationRead);
 }

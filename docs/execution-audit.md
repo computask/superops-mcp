@@ -1,5 +1,20 @@
 # SuperOps MCP Execution Safety Verification
 
+## Gateway errors during staged reads — 30 December 2026
+
+An intermittent gateway error before the dispatcher acknowledged a read
+could exhaust all short retries within the same invocation. A classification
+could then remain applied without its private note or final status.
+
+For automatic operation reads with a durable journal, a matching key and no
+receipt, transient gateway errors now yield to the existing continuation. The
+delay respects Retry-After and the recovery window is bounded by the original
+read creation time. Recovery reuses the saved read key and body and requires
+fresh evidence before continuing. Existing receipt handling, stale checks,
+mutation safeguards and the terminal reconciliation process remain in force.
+Synthetic tests cover the time bound, read identity, fresh verification,
+write exclusions and resumption from the note deduplication checkpoint.
+
 ## Pre-write reassessment — 20 October 2026
 
 A terminal Workspace Agent failure after successful preparation can now schedule

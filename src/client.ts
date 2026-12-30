@@ -97,6 +97,30 @@ export class SuperOpsClient {
           error = new DispatcherPendingError(readSession.record.requestId, idempotencyKey, readSession.record.state,
             undefined, readSession.record.upstreamHttpStatus, readSession.record.errorClassification);
         }
+        // A gateway failure before a receipt on a journalled operation READ
+        // is not a failed mutation. Yield the current checkpoint instead of
+        // exhausting all short retries in this invocation. The journal owns
+        // the original body/key; recovery still forces a fresh verification
+        // after delivery. Never replace a receipt, renew a terminal read or
+        // infer permission to submit a write from this condition.
+        if (!isWrite && readSession?.operationRead && readSession.record.state === "submission_unknown" &&
+            !readSession.record.requestId && readSession.record.idempotencyKey === idempotencyKey &&
+            error instanceof SuperOpsHttpError && [502, 503, 504].includes(error.status)) {
+          const now = Date.now();
+          const deadline = Math.min(Date.parse(readSession.record.createdAt) + 60_000,
+            Date.parse(readSession.record.recoveryDeadlineAt ?? "") || Infinity);
+          const retryAfter = Math.max(4, Math.ceil(error.retryAfter ?? 0));
+          const next = now + retryAfter * 1000;
+          if (!(next < deadline)) throw error;
+          const unavailable = new DispatcherPendingError(undefined, idempotencyKey, "submission_unknown",
+            retryAfter, undefined, "DISPATCHER_READ_GATEWAY_UNAVAILABLE", error.status);
+          unavailable.readRecovery = {durable: true, nextEligibleAt: new Date(next).toISOString(),
+            deadlineAt: new Date(deadline).toISOString(),
+            journalIdentity: {workflowHash: readSession.record.workflowHash, payloadHash: readSession.record.payloadHash}};
+          unavailable.message = "Dispatcher gateway unavailable before read acknowledgement. Resume the saved operation read.";
+          recordDispatcherReadFailure(unavailable);
+          throw unavailable;
+        }
         if (error instanceof DispatcherPendingError && readSession) {
           // A newly queued receipt may lack an upstream recovery deadline.
           // Its persisted creation time supplies a fixed local bound; a later

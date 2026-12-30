@@ -62,6 +62,54 @@ function call(ns: ReturnType<typeof namespace>, owner = "synthetic-reader", auto
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("durable dispatcher read receipts", () => {
+  it.each([502, 503])("hands an unacknowledged %i operation read to a fresh invocation, keeping the same key and checking live state", async status => {
+    vi.useFakeTimers(); vi.setSystemTime(START);
+    const ns = namespace(), keys: string[] = [], bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      keys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
+      bodies.push(String(init?.body));
+      if (keys.length === 1) return new Response("gateway unavailable", {status, headers: {"Retry-After":"7"}});
+      const requestId = keys.length === 2 ? ID : "8e5f4cdd-c8e5-4a8b-82f3-7ea1f96272d2";
+      return Response.json({data:{getTicket:{ticketId:"synthetic-ticket", revision:keys.length}}},
+        {headers:{"X-Dispatcher-Request-Id":requestId,"X-Dispatcher-Status":"succeeded"}});
+    }));
+    const read = () => call(ns,"synthetic-reader",true,"outer",()=>withDispatcherOperation("synthetic-operation","item",
+      ()=>new SuperOpsClient(credentials).query(QUERY,VARIABLES)));
+    await expect(read()).rejects.toMatchObject({name:"DispatcherPendingError", state:"submission_unknown",
+      dispatcherHttpStatus:status,requestId:undefined, retryAfter:7,
+      readRecovery:{durable:true,nextEligibleAt:new Date(START+7000).toISOString(),deadlineAt:new Date(START+60000).toISOString()}});
+    expect(keys).toHaveLength(1);
+    expect(records(ns)[0]).toMatchObject({generation:1,state:"submission_unknown",idempotencyKey:keys[0]});
+    vi.advanceTimersByTime(7000);
+    await expect(read()).resolves.toMatchObject({getTicket:{revision:3}});
+    expect(keys).toHaveLength(3);
+    expect(keys[0]).toBeTruthy();expect(keys[1]).toBe(keys[0]);expect(keys[2]).not.toBe(keys[1]);
+    expect(new Set(bodies).size).toBe(1);
+    expect(records(ns)[0]).toMatchObject({generation:2,previousRequestId:ID,delivered:true});
+  });
+  it("never extends a gateway recovery past the saved read deadline",async()=>{
+    vi.useFakeTimers();vi.setSystemTime(START);const ns=namespace();
+    const fetch = vi.fn(async()=>new Response(null,{status:502}));vi.stubGlobal("fetch",fetch);
+    const read=()=>call(ns,"synthetic-reader",true,"outer",()=>withDispatcherOperation("synthetic-operation","item",
+      ()=>new SuperOpsClient(credentials).query(QUERY,VARIABLES)));
+    await expect(read()).rejects.toMatchObject({state:"submission_unknown"});
+    vi.advanceTimersByTime(57000);
+    await expect(read()).rejects.toMatchObject({name:"SuperOpsHttpError",status:502});
+    expect(records(ns)[0].generation).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("does not classify a mutation, an ordinary read, or a known rejection as a pending operation read",async()=>{
+    const ns=namespace();
+    const fetch = vi.fn(async()=>new Response(null,{status:502}));vi.stubGlobal("fetch",fetch);
+    await expect(call(ns,"manual",false)).rejects.toMatchObject({name:"SuperOpsHttpError",status:502});
+    await expect(call(ns,"write",true,"outer",()=>withDispatcherOperation("synthetic-operation","item",
+      ()=>new SuperOpsClient(credentials).mutate("mutation Synthetic { updateTicket(input:{}) { ticketId } }"))))
+      .rejects.toMatchObject({name:"SuperOpsHttpError",status:502});
+    fetch.mockImplementationOnce(async()=>new Response(null,{status:401}));
+    await expect(call(ns,"other",true,"outer",()=>withDispatcherOperation("synthetic-operation","item",
+      ()=>new SuperOpsClient(credentials).query(QUERY,VARIABLES)))).rejects.toMatchObject({name:"SuperOpsHttpError",status:401});
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it("keeps frozen candidates while reassessment obtains fresh evidence once per bounded generation",async()=>{
     vi.useFakeTimers();vi.setSystemTime(START);
     const ns=namespace(),replies=new Map<string,number>();let posts=0;

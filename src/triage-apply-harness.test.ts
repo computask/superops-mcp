@@ -1201,14 +1201,20 @@ describe("deterministic end-to-end apply-triage harness", () => {
     harness.assertGlobalInvariants(record);
   });
 
-  it("D: unavailable note retrieval stops before note creation and status close", async () => {
+  it("D: persistently unavailable note retrieval stops before note creation and status close", async () => {
     const harness = new TriageHarness("note-read-unavailable", {
       classified: true,
       noteReadUnavailable: true,
     });
-    const { parsed } = await harness.invoke();
-    const result = firstResult(parsed);
+    await harness.invoke();
+    const pending = await harness.record();
+    expect(pending.state).toBe("Rescheduled");
+    expect(pending.pendingItems).toEqual([TICKET_NUMBER]);
+    expect(harness.history.kinds("superops.write.")).toEqual([]);
+    harness.clock.advanceTo(new Date(Date.now() + 61_000).toISOString());
+    await harness.resume(new Date().toISOString());
     const record = await harness.record();
+    const result = itemResult(record);
 
     expect(result).toMatchObject({
       finalOutcome: "Failed",
@@ -2338,6 +2344,36 @@ describe("deterministic end-to-end apply-triage harness", () => {
     expect(firstResult(parsed)).toMatchObject({ finalOutcome: "SkippedChangedSinceSnapshot", writeAttempted: false });
     expect(harness.history.kinds("superops.write.")).toEqual([]);
     harness.assertGlobalInvariants(record);
+  });
+
+  it("retains the classification checkpoint through a gateway outage before the next read receipt", async () => {
+    const harness = new TriageHarness("gateway-after-note-dedupe");
+    await harness.seedCheckpoint("NoteDedupeChecked");
+    const error = new DispatcherPendingError(undefined, "saved-key", "submission_unknown",
+      4, undefined, "DISPATCHER_READ_GATEWAY_UNAVAILABLE", 502);
+    const next = new Date(Date.now() + 4000).toISOString();
+    error.readRecovery = { durable: true, nextEligibleAt: next };
+    const spy = vi.spyOn(SuperOpsClient.prototype, "query").mockRejectedValueOnce(error);
+    try {
+      await harness.resume();
+      const waiting = await harness.record();
+      expect(waiting.state).toBe("Rescheduled");
+      expect(waiting.nextEligibleTime).toBe(next);
+      expect(waiting.itemStates[TICKET_NUMBER]).toMatchObject({
+        stage: "NoteDedupeChecked", writeAttempted: true, partialWrite: true,
+        errorClass: "DispatcherReadPending",
+      });
+      expect(harness.history.kinds("superops.write.")).toEqual([]);
+      const terminal = await harness.resumeUntilTerminal();
+      expect(terminal.state).toBe("Completed");
+      expect(itemResult(terminal)).toMatchObject({ finalOutcome: "Resolved", finalVerificationState: "Verified" });
+      expect(harness.history.count("superops.write.classification")).toBe(0);
+      expect(harness.history.count("superops.write.note")).toBe(1);
+      expect(harness.history.count("superops.write.status")).toBe(1);
+      harness.assertGlobalInvariants(terminal);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   const checkpoints = [
