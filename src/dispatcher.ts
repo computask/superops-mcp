@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { assertTriageRunWriteLease } from "./triage-run-lease.js";
+import { assertTriageRunWriteLease, automaticTriageRunActive } from "./triage-run-lease.js";
 import { capturedDispatcherFetch } from "./graphql-capture.js";
-import { getExecutionConfig, hasExecutionBudgetFor, recordSubrequestFinish, recordTypedSubrequestStart, withExecutionItem } from "./execution.js";
+import { getExecutionConfig, getExecutionState, hasExecutionBudgetFor, recordSubrequestFinish, recordTypedSubrequestStart, withExecutionItem } from "./execution.js";
 import { fetchSafeDispatcherDiagnostics, type DispatcherDiagnosticResult, type DispatcherDiagnosticRetrieval, type SafeDispatcherDiagnostics } from "./dispatcher-diagnostics.js";
 import { validDispatcherVerification, type DispatcherVerification } from "./dispatcher-verification.js";
 import { withDispatcherReadScope, type DispatcherReadCheckpoint } from "./dispatcher-read-journal.js";
@@ -361,8 +361,24 @@ export async function dispatcherFetch(body: string, options: {
     }
     if (!requestId) throw new DispatcherPendingError(undefined, options.idempotencyKey, "missing_receipt");
     if (polling && response.ok && !pending.has(state)) throw new DispatcherPendingError(requestId, options.idempotencyKey, "invalid_status");
-    if (Date.now() + seconds * 1000 >= deadline) throw new DispatcherPendingError(requestId, options.idempotencyKey, "pending", seconds, observedHttpStatus, observedErrorClassification, response.status);
-    await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+    // A status GET that still finds a queued evidence read also costs a
+    // durable checkpoint. Pace these repeated checks while the dispatcher
+    // drains. Keep the first check fast, retain the same receipt and honor
+    // both upstream delays and the original invocation deadline.
+    const execution = getExecutionState();
+    const pace = polling && state === "queued" && seconds > 0 && !options.mutation &&
+      options.checkpointReadReceipt && automaticTriageRunActive() &&
+      execution?.toolName === "superops_tickets_triage_evidence_recover";
+    const until = pace ? Math.min(deadline, execution.startedMs + execution.config.maxDurationMs - execution.config.safeRemainingTimeMs) : deadline;
+    const remaining = until - Date.now();
+    const minimum = seconds * 1000;
+    if (minimum >= remaining || (pace && !hasExecutionBudgetFor(1))) {
+      throw new DispatcherPendingError(requestId, options.idempotencyKey, "pending", seconds, observedHttpStatus, observedErrorClassification, response.status);
+    }
+    // Preserve the final normal check if there is no room to space it out.
+    const pacedMs = pace ? Math.min(2000, execution.config.maxSingleDelayMs) : 0;
+    const delayMs = pacedMs < remaining ? Math.max(minimum, pacedMs) : minimum;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
   }
   throw new DispatcherPendingError(requestId, options.idempotencyKey, "poll_limit", observedRetryAfter, observedHttpStatus, observedErrorClassification, observedDispatcherHttpStatus);
 }

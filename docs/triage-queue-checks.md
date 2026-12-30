@@ -3,8 +3,10 @@
 The support trigger uses the named TriageQueueReader service in this Worker.
 The default public handler exposes neither operation. The existing Dispatcher
 carries all reads. In env mode, the service requires an enabled MCP and
-configured producer. It uses a 4.5 second timeout and one read attempt per
-invocation. No new public tool, account, data store or credential is required.
+configured producer. Each read has 6.5 seconds and one submission attempt.
+The trigger allows 7.25 seconds for the private binding. A list and three
+marker checks have a combined timeout of 29 seconds. A late receipt cannot
+establish an empty queue. No new account, data store or credential is required.
 
 The queue read asks for the first 100 New Calls records. It requires a complete
 single page with a matching total, validates identity and status, and projects

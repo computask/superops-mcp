@@ -424,6 +424,43 @@ test('a failed note read does not starve the next ticket, including records with
 });
 
 const minute = 60000;
+test('unavailable queue passes preserve recent checks without reporting or acting on a stale list',async()=>{
+  const f=fixture(), rows=[row(1,start-800000),row(2,start-750000),row(3,start-700000)];
+  const changed=[rows[0],rows[1],{...rows[2],updated:start+minute}];
+  f.replies.push(rows,'present','absent','present',rows,'absent',new Error('delayed'),
+    new Response(null,{status:429,headers:{'Retry-After':'480'}}),changed,'absent');
+  const once=await mod.reviewQueue(f.config,null,start);
+  const before=await mod.reviewQueue(f.config,once,start+5*minute);
+  assert.equal(before.missing,1);
+  const down=await mod.reviewQueue(f.config,before,start+10*minute);
+  const throttled=await mod.reviewQueue(f.config,down,start+15*minute);
+  assert.equal(down.status,'unavailable');
+  assert.equal(throttled.status,'throttled');
+  assert.equal(throttled.due,start+23*minute);
+  for(const r of [down,throttled]){
+    const summary=mod.publicQueueReview(r);
+    assert.equal(summary.total,null);
+    assert.equal(summary.missing,null);
+    assert.equal(summary.lastCompleteAt,iso(before.at));
+    assert.equal(mod.scheduleQueueRecovery(f.state,f.config,r,r.at),false);
+    assert.equal(mod.recoverySummary(f.state,f.config,r,r.at),'unavailable');
+  }
+  const after=await mod.reviewQueue(f.config,throttled,start+24*minute);
+  assert.equal(after.status,'complete');
+  assert.equal(after.noteReads,1);
+  assert.equal(after.reused,2);
+  assert.equal(after.cachedMissing,1);
+  assert.equal(after.missing,2);
+  assert.equal(after.oldestNoteCheck,start);
+  assert.equal(f.paths.at(-1),'/marker/10003');
+  f.replies.push(new Error('down after expiration'),rows,'present','present','present');
+  const expired=await mod.reviewQueue(f.config,after,start+90*minute);
+  assert.equal(expired.cache.length,0);
+  const back=await mod.reviewQueue(f.config,expired,start+95*minute);
+  assert.equal(back.noteReads,3);
+  assert.equal(back.reused,0);
+  assert.equal(f.calls.length,0);
+});
 test('a burst drains in exact non-overlapping trios with one saved remainder across restarts',async()=>{
   const f=fixture();
   const rows=Array.from({length:80},(_,i)=>row(i+1,start-59000+i*800)).reverse();

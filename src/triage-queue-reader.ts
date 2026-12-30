@@ -91,7 +91,7 @@ export async function readTriageQueue(request: Request, env: Env): Promise<Respo
   try {
     return await runWithCredentials(credentials, () => runWithExecutionConfig({
       ...env, SUPEROPS_EXECUTION_MAX_READ_RETRY_ATTEMPTS: "1",
-      SUPEROPS_EXECUTION_REQUEST_TIMEOUT_MS: "4500",
+      SUPEROPS_EXECUTION_REQUEST_TIMEOUT_MS: "6500",
     }, () => runWithExecutionContext("triage_queue_check", async () => {
       const client = getClient();
       if (url.pathname === "/queue") {

@@ -4347,7 +4347,7 @@ async function readQueueService(config, id) {
   try {
     const path = id === undefined ? "/queue" : "/marker/" + id;
     const response = await config.queueReader.fetch(new Request("https://triage.internal" + path,
-      {signal: AbortSignal.timeout(5500), redirect: "manual"}));
+      {signal: AbortSignal.timeout(7250), redirect: "manual"}));
     if (response.status === 429) {
       const delay = Number(response.headers.get("Retry-After"));
       return {status: "throttled", delay: Number.isFinite(delay) && delay > 0 ? Math.min(86400, delay) * 1000 : 60000};
@@ -4742,6 +4742,14 @@ async function reviewQueue(config, prior, now) {
   };
   const list = await readQueueService(config);
   if (list.status !== "complete") {
+    // A list outage must not restart a long review. Preserve only recent
+    // checks, never queue counts or admission. A fresh complete inventory
+    // must still match the original identity, revision and untouched flag.
+    if (Array.isArray(prior?.cache)) {
+      review.cache = prior.cache.filter(t => t.updated !== null &&
+        Number.isSafeInteger(t.checked) && t.checked > 0 && t.checked <= now &&
+        now - t.checked < REVIEW_REFRESH && ["present","absent"].includes(t.marker));
+    }
     if (list.status === "throttled") {
       review.status = "throttled";
       review.due = Math.max(review.due, now + list.delay);

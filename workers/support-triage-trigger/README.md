@@ -1,5 +1,18 @@
 # Email triage trigger — Git deployment
 
+## 30 December 2026 · Busy queue checks
+
+The previous trigger at 726bda3 had module SHA-256
+1d74509cddbec8b467734f95010ad8d004b9a55860fe5be981a46ee2ba60f405.
+
+Five queue or marker reads ran out of time despite eventual upstream success.
+The binding allows 7.25 seconds for each single-submission 6.5 second read.
+An unavailable or throttled listing still cannot supply counts, start queue
+recovery or prove absence. Keep unexpired markers with their original check
+times across that interruption. A later complete list must match identity,
+creation, revision and untouched status before reuse. The usual live checks
+remain mandatory before catch-up.
+
 ## 30 December 2026 · Mail bursts
 
 The previous trigger at 839b233 had module SHA-256
@@ -356,7 +369,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-1d74509cddbec8b467734f95010ad8d004b9a55860fe5be981a46ee2ba60f405.
+a7c89e0bfd54ca06b970385ff1a8ac848f2d4da7d4de62d0dd7bbe442c9c2ff6.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

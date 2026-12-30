@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SuperOpsClient, runWithCredentials } from "./client.js";
-import { DispatcherPendingError, reconcileCurrentDispatcherReceipt, withDispatcherOperation } from "./dispatcher.js";
+import { dispatcherFetch, DispatcherPendingError, reconcileCurrentDispatcherReceipt, withDispatcherOperation } from "./dispatcher.js";
 import { authorizeDispatcherReadRenewals, authorizeDispatcherReadReassessment, DispatcherReadJournal, type DispatcherReadRecord, TERMINAL_READ_RENEWAL_PROTOCOL, type TerminalReadRenewal, withDispatcherReadScope } from "./dispatcher-read-journal.js";
 import { SuperOpsOperationLedger, runWithOperationStore } from "./operation-store.js";
 import { runWithAuditContext } from "./audit.js";
@@ -12,7 +12,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { createRequire } from "node:module";
-import { runWithTriageLeaseEnvironment } from "./triage-run-lease.js";
+import { runWithTriageLeaseEnvironment, runWithTriageRunContext } from "./triage-run-lease.js";
 
 const START = Date.parse("2026-10-07T12:00:00.000Z");
 const ID = "9714f5f6-e9c5-4e03-95b8-de82d37b7bac";
@@ -135,6 +135,38 @@ describe("durable dispatcher read receipts", () => {
     expect(posts).toBe(4);
     expect(records(ns)).toHaveLength(4);
     expect(records(ns).every(r=>r.generation===1&&r.delivered)).toBe(true);
+  });
+  it.each([
+    ["automatic", "queued", 1, [0,1000,3000,5000]],
+    ["last-check", "queued", 1, [0,1000,3000,4000]],
+    ["automatic", "queued", 3, [0,3000,6000]],
+    ["automatic", "running", 1, [0,1000,2000,3000,4000,5000]],
+    ["automatic", "retry_wait", 1, [0,1000,2000,3000,4000,5000]],
+    ["manual", "queued", 1, [0,1000,2000,3000,4000,5000]],
+    ["query", "queued", 1, [0,1000,2000,3000,4000,5000]],
+  ] as const)("paces delayed evidence receipt checks for %s %s with a %s second minimum", async (mode, state, delay, expected) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    const calls:number[] = [], methods:string[] = [];
+    vi.stubGlobal("fetch",vi.fn(async (url:string, init?:RequestInit) => {
+      calls.push(Date.now()-START);
+      methods.push(init?.method ?? "");
+      if (init?.method !== "POST") expect(url.endsWith("/v1/requests/"+ID)).toBe(true);
+      if (Date.now()-START >= (mode==="last-check"?4000:5000)) return success();
+      return Response.json({requestId:ID, source:"superops-mcp", status:state}, {
+        status:init?.method==="POST"?202:200,
+        headers:{"X-Dispatcher-Request-Id":ID, "X-Dispatcher-Status":state, "Retry-After":String(delay)}});
+    }));
+    const run = {triggerId:"triage-93-00000000-0000-4000-8000-000000000093",attempt:1};
+    const tool = mode==="query"?"superops_tickets_query":"superops_tickets_triage_evidence_recover";
+    const pending = runWithExecutionConfig({SUPEROPS_EXECUTION_REQUEST_TIMEOUT_MS:mode==="last-check"?"4500":"10000"},
+      () => runWithTriageRunContext(mode==="manual"?undefined:run, () =>
+        runWithExecutionContext(tool, () => dispatcherFetch("{}", {idempotencyKey:"synthetic-read",
+          env:credentials.dispatcher, checkpointReadReceipt: async () => {}}))));
+    await vi.advanceTimersByTimeAsync(6500);
+    expect((await pending).status).toBe(200);
+    expect(calls).toEqual(expected);
+    expect(methods).toEqual(["POST",...Array(expected.length-1).fill("GET")]);
   });
   function evidenceFixture(queued = false) {
     const ns=namespace(), receipts=new Map<string,unknown>(), postCounts=new Map<string,number>();

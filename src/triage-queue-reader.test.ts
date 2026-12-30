@@ -11,7 +11,7 @@ const info = { page: 1, pageSize: 100, totalCount: 1, hasMore: false };
 const row = { ticketId: "9876543210123456789", displayId: "12345", source: "EMAIL", status: "New Calls",
   createdTime: "2026-01-01T07:05:02.321", updatedTime: "2026-01-01T07:05:02.322Z" };
 const result = { tickets: [row], listInfo: info };
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("private queue reader", () => {
   it("checks the precise server-side status and projects minimal email metadata", async () => {
@@ -129,6 +129,27 @@ describe("private queue reader", () => {
     expect(variables).toEqual({input: {ticketId: "1234"}});
     expect(query).not.toMatch(/mutation|author|attachment/);
   });
+
+  it.each([["/queue",true],["/marker/1234",true],["/queue",false]] as const)(
+    "retrieves a delayed receipt once within the queue deadline (%s, ready %s)", async (path, ready) => {
+      vi.useFakeTimers();
+      const start = Date.now(), requestId = crypto.randomUUID(), calls:string[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (url:string, init?:RequestInit) => {
+        calls.push(init?.method ?? "");
+        if (init?.method === "POST") return Response.json({requestId, source:"superops-mcp", status:"queued"},
+          {status:202,headers:{"X-Dispatcher-Request-Id":requestId,"X-Dispatcher-Status":"queued"}});
+        expect(url.endsWith("/v1/requests/"+requestId)).toBe(true);
+        if (!ready || Date.now()-start<5300) return Response.json({requestId, source:"superops-mcp", status:"queued"});
+        return Response.json({requestId, source:"superops-mcp", status:"succeeded", httpStatus:200,
+          response:{data:path==="/queue"?{getTicketList:result}:{getTicketNoteList:[]}}});
+      }));
+      const pending = readTriageQueue(call(path),env);
+      await vi.advanceTimersByTimeAsync(7100);
+      const r = await pending;
+      expect(r.status).toBe(ready?200:503);
+      expect(await r.json()).toMatchObject({status:ready?"complete":"unavailable"});
+      expect(calls).toEqual(["POST",...Array(6).fill("GET")]);
+    });
 
   it("passes a bounded throttle delay without resubmitting the read", async () => {
     for (const response of [new Response("", {status: 429, headers: {"Retry-After": "75"}}),

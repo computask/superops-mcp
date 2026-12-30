@@ -1,5 +1,20 @@
 # SuperOps MCP Execution Safety Verification
 
+## Receipt polling during dispatcher congestion — 30 December 2026
+
+One automatic evidence invocation used 38 subrequests on a single ticket.
+Its initial lookup took eight seconds. Two subsequent reads were still
+queued at handoff and their receipts confirmed success over 25 seconds
+after submission. Such long waits still require durable continuation.
+
+For journalled automatic evidence reads only, keep the first check at the
+ordinary interval. When a GET still says queued, space the next checks by
+two seconds within the configured delay and remaining time. Preserve longer
+upstream retry instructions, the last normal check near the deadline, the
+original receipt, all checkpoints and the existing request limits. Running
+requests, throttles, manual tools, other searches and writes keep their
+previous timing.
+
 ## Automated email evidence during a burst — 30 December 2026
 
 The private API agent, email trigger and evidence tool now specify one
