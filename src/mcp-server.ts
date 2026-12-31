@@ -1118,7 +1118,11 @@ export function createMcpServer(options: McpServerOptions = {}): Server {
           }
         }
         if (name === "superops_tickets_query") {
-          try { await recordTriageRunQuery(args, JSON.parse(result.content.find(item => item.type === "text")?.text ?? "{}"), result.structuredContent, dispatcherReadFailure()); }
+          try {
+            const block = result.content.find(item => item.type === "text");
+            const narrowed = await recordTriageRunQuery(args, JSON.parse(block?.text ?? "{}"), result.structuredContent, dispatcherReadFailure());
+            if (block && narrowed) block.text = JSON.stringify(narrowed);
+          }
           catch { /* An unavailable observation must not discard usable read evidence. */ }
         }
         if (name === "superops_tickets_prepare_triage_plan") {

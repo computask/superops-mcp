@@ -2095,6 +2095,7 @@ __name(isExplicitChannelUnavailableResponse, "isExplicitChannelUnavailableRespon
 function buildAgentInput(triggerId, scope, attempt = 1, resultCallbackEnabled = false, captureEnabled = true, reassessment) {
   const preparationInstructions = [
     "",
+    "Use only records returned by the bounded query. excludedByPriorOperationCount belongs to earlier operations and is outside this batch. If validation splits a proposal into eligibleCandidateTicketNumbers and deferredCandidateTicketNumbers, use the one allowed correction immediately to prepare just the eligible numbers and their matching actions, with unchanged evidence. Keep the others deferred. This never applies after a denial, intent or apply.",
     "Before read-only preparation, check every assigned ticket, including an existing TaskGroup assignment. Set actions[i].expectedClient to the exact client string from that same immutable ticket's frozen evidence, preserving case and spaces. Omit expectedClientHash and both target client fields. Only an explicit client:null permits fallback. Missing or conflicting evidence blocks the ticket. If the tool reports expected_client_missing, only the existing single construction correction may fill an omitted name from complete original evidence. Never replace a supplied value, refresh a timestamp, or correct a mismatch. Preserve any preparationIssue code as a diagnostic only.",
     ...(reassessment ? [
       `FRESH PRE-WRITE REASSESSMENT ${reassessment.generation} of at most 2: the previous Agent failed after preparation and the server fenced it before any write intent, write check or durable operation. This is a new assessment, not approval to replay its old plan.`,
@@ -2548,7 +2549,12 @@ __name(opaqueAttentionCutoff, "opaqueAttentionCutoff");
 function scopeOverlapsAttention(state, config, candidate) {
   if (!attentionFenceIsActive(state, config)) return false;
   const blockedScope = attentionBlockedWindowScope(state, config);
-  const fences = [...attentionScopes(state), blockedScope, state.unavailableRetryWindow?.scope, ...heldScopes(state)].filter(Boolean);
+  const origin = validationRecoveryOrigin(state,candidate);
+  // Only this one immutable, untouched member may pass its own failed
+  // preparation fence. Never discard an unrelated hold or opaque window.
+  const attention = attentionScopes(state).filter(fence=>!origin || !triageScopesEqual(fence,origin.scope));
+  const fences = [...attention, blockedScope, state.unavailableRetryWindow?.scope, ...heldScopes(state)].filter(Boolean);
+  if (origin && !fences.length) return false;
   if (candidate?.mode === "new-email-tickets" && candidate.replayOfEventId !== void 0 && candidate.targetTicketNumbers?.length === 1) {
     const matchingFences = fences.filter((scope) =>
       scope.mode === "new-email-tickets" && finiteScopeBounds(scope) !== null &&
@@ -3469,6 +3475,10 @@ function recordUnavailableNeedsAttention(state, scope, now, retryCount, candidat
 __name(recordUnavailableNeedsAttention, "recordUnavailableNeedsAttention");
 function appendNeedsAttentionScope(state, scope) {
   const protectedScope = scope.mode === "new-email-tickets" ? { ...scope } : { ...scope };
+  // A later incident with the same bounds supersedes any earlier exception.
+  for (const lease of state.runWriteLeases) {
+    if (lease.validationRecovery && triageScopesEqual(lease.scope,protectedScope)) delete lease.validationRecovery;
+  }
   if (!state.needsAttentionScopes.some((existing) => scopeIdentity(existing) === scopeIdentity(protectedScope))) {
     state.needsAttentionScopes = [...state.needsAttentionScopes, protectedScope].slice(-96);
   }
@@ -3626,6 +3636,7 @@ __name(recoverStaleAcceptedRun, "recoverStaleAcceptedRun");
 const RUN_LEASE_PROTOCOL = "triage-run-lease-v1";
 const RUN_START_PROTOCOL = "triage-run-start-v1";
 const SUBSET_OPERATION_PROTOCOL = "triage-subset-operations-v1";
+const QUERY_PARTITION_PROTOCOL = "triage-query-partition-v1";
 const PREWRITE_REASSESSMENT_PROTOCOL = "triage-prewrite-reassessment-v1";
 function subsetOperationId(triggerId, numbers) {
   let hash = 2166136261;
@@ -3642,6 +3653,53 @@ function correlatedReference(lease, reference) {
     reference.ticketNumbers.every(id=>typeof id==="string" && /^\d{1,24}$/.test(id)) &&
     new Set(reference.ticketNumbers).size===reference.ticketNumbers.length &&
     reference.operationId === subsetOperationId(lease.triggerId,reference.ticketNumbers));
+}
+// An accepted handoff can keep writing after the Agent returns. Reserve only
+// members of a correlated operation (or an item admitted at live pre-write),
+// never an entire time window or the other candidates in a mixed query.
+function ownsTicket(lease, number) {
+  return lease.authorizedItems.includes(number) || operationReferences(lease).some(ref =>
+    correlatedReference(lease,ref) && Array.isArray(ref.ticketNumbers) && ref.ticketNumbers.includes(number));
+}
+function priorOperationOwns(state, triggerId, number) {
+  return state.runWriteLeases.some(lease => lease.triggerId !== triggerId && ownsTicket(lease,number));
+}
+function validQueryCandidates(rows, numbers, scope) {
+  const bounds = finiteScopeBounds(scope);
+  return bounds && Array.isArray(rows) && rows.length > 0 && rows.length === numbers.length &&
+    rows.every((row,i) => isRecord(row) && keysAreBounded(row, ["number","id","created"]) &&
+      row.number === numbers[i] && typeof row.id === "string" && /^[1-9]\d{0,23}$/.test(row.id) &&
+      Number.isSafeInteger(row.created) && row.created >= bounds.from && row.created < bounds.to) &&
+    new Set(rows.map(row=>row.id)).size === rows.length;
+}
+function freezeQueryPartition(state, lease, body) {
+  const {ticketNumbers:numbers, candidates, invocationId} = body;
+  if (!Array.isArray(numbers) || numbers.length > 50 ||
+      !numbers.every(id=>typeof id==="string" && /^\d{1,24}$/.test(id)) ||
+      new Set(numbers).size!==numbers.length) return null;
+  const partitioned = body.partitionProtocol===QUERY_PARTITION_PROTOCOL && invocationId &&
+    lease.startGuardProtocol===RUN_START_PROTOCOL && !lease.scope.targetTicketNumbers &&
+    validQueryCandidates(candidates,numbers,lease.scope);
+  // Old bindings may still observe ordinary queries during a rolling deploy.
+  // Never drop a candidate on an old binding or change an existing snapshot.
+  if (body.partitionProtocol !== undefined && (body.partitionProtocol!==QUERY_PARTITION_PROTOCOL ||
+      !validQueryCandidates(candidates,numbers,lease.scope))) return null;
+  const excluded = partitioned ? (lease.queryCompleted ? lease.excludedTicketNumbers ?? [] :
+    numbers.filter(number=>priorOperationOwns(state,lease.triggerId,number))) : [];
+  const effective = numbers.filter(number=>!excluded.includes(number));
+  const rows = partitioned ? candidates.filter(row=>!excluded.includes(row.number)) : undefined;
+  if (lease.queryTicketNumbers && JSON.stringify(lease.queryTicketNumbers)!==JSON.stringify(effective) ||
+      lease.queryCandidates && JSON.stringify(lease.queryCandidates)!==JSON.stringify(rows)) return null;
+  if (partitioned && !lease.queryCompleted) {
+    lease.queryCandidates = rows;
+    lease.excludedTicketNumbers = excluded;
+  }
+  lease.queryTicketNumbers = effective;
+  lease.queryCompleted = true;
+  lease.queryInvocationId = invocationId;
+  lease.pendingRead = undefined;
+  return partitioned ? {observed:true, partitionProtocol:QUERY_PARTITION_PROTOCOL, invocationId,
+    ticketNumbers:effective, excludedTicketNumbers:numbers.filter(id=>excluded.includes(id))} : {observed:true};
 }
 const TERMINAL_READ_RENEWAL_PROTOCOL = "bounded-terminal-read-v1";
 function renewableReadFailure(read) {
@@ -3700,6 +3758,8 @@ function ensureAcceptedWriteLease(state, config) {
     assessmentOnly: previous ? previous.assessmentOnly : true,
     ...(previous ? {pendingRead: previous.pendingRead, queryCompleted: freshQuery ? undefined : previous.queryCompleted,
       queryTicketNumbers: freshQuery ? undefined : previous.queryTicketNumbers,
+      queryCandidates: freshQuery ? undefined : previous.queryCandidates,
+      excludedTicketNumbers: freshQuery ? undefined : previous.excludedTicketNumbers,
       queryInvocationId: freshQuery ? undefined : previous.queryInvocationId, operationReference: previous.operationReference,
       operationReferences: previous.operationReferences, subsetProtocol: previous.subsetProtocol,
       intentUnsettled: previous.intentUnsettled,
@@ -3719,6 +3779,13 @@ function checkRunWriteLease(state, config, body, now, validatedContinuationLease
       body.attempt !== undefined && body.attempt !== lease.attempt) return denied;
   // Even a rejected write check ends eligibility for first-read-only recovery.
   lease.writeCheckObserved = true;
+  // Also fence a stale result, a legacy MCP, or a lost observation response.
+  // An existing operation keeps its own item so its receipt can finish.
+  const requested = [...(Array.isArray(body.expectedTicketNumbers) ? body.expectedTicketNumbers : []),
+    ...(body.itemKey !== undefined ? [body.itemKey] : [])];
+  if (requested.some(id=>lease.excludedTicketNumbers?.includes(id) ||
+      !ownsTicket(lease,id) && priorOperationOwns(state,lease.triggerId,id)))
+    return {...denied, reason:"ticket_owned_by_another_operation"};
   const recovery = lease.scope?.recoveryTicketId;
   if (recovery) {
     const target = lease.scope.targetTicketNumbers?.[0];
@@ -3729,7 +3796,7 @@ function checkRunWriteLease(state, config, body, now, validatedContinuationLease
     if (body.ticketCreatedTime !== undefined || body.ticketSource !== undefined) {
       const proof = body.recoveryProof;
       const updated = proof?.updatedTime;
-      const timestamp = typeof updated === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z?$/.test(updated) ?
+      const timestamp = typeof updated === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?Z?$/.test(updated) ?
         Date.parse(updated.endsWith("Z") ? updated : updated + "Z") : NaN;
       // The first mutation must still see the exact untouched revision.
       // A subsequent private note can follow our own verified field update.
@@ -3763,7 +3830,7 @@ function checkRunWriteLease(state, config, body, now, validatedContinuationLease
     if (body.ticketCreatedTime !== undefined || body.ticketSource !== undefined) {
       // These fields come from the MCP's mandatory live pre-write read, not Agent evidence.
       const createdText = body.ticketCreatedTime ?? "";
-      const created = Date.parse(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(createdText) ? createdText + "Z" : createdText);
+      const created = Date.parse(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(createdText) ? createdText + "Z" : createdText);
       const scope = lease.scope;
       if (scope?.mode !== "new-email-tickets" || body.ticketSource !== scope.source ||
           !Number.isFinite(created) || created < Date.parse(scope.createdFrom) || created >= Date.parse(scope.createdTo)) {
@@ -4406,11 +4473,12 @@ async function readQueueService(config, id) {
     return unavailable;
   }
 }
-async function queueDecision(config, scope, delayed) {
+async function queueDecision(config, scope, delayed, state) {
   const list = await readQueueService(config);
   if (list.status !== "complete") return list;
   const from = Date.parse(scope.createdFrom), to = Date.parse(scope.createdTo);
-  const matching = list.rows.filter(row => row.created >= from && row.created < to);
+  const matching = list.rows.filter(row => row.created >= from && row.created < to &&
+    !priorOperationOwns(state,state.pendingTriggerId,row.number));
   if (!matching.length) return {status:"empty",rows:list.rows};
   // Only check a small repeat window for existing notes. Fresh candidates
   // should reach the normal Agent without an additional marker lookup.
@@ -4471,6 +4539,83 @@ function partitionFreshEmail(state,config,scope,matching,now) {
 }
 const CLIENT_PREPARATION_ISSUES = new Set(["expected_client_missing", "expected_client_mismatch",
   "assigned_client_incomplete", "client_data_unavailable"]);
+function validValidationPartition(lease, observation) {
+  const p = observation?.partition, numbers = lease.queryTicketNumbers;
+  if (observation?.state!=="unavailable" || !isRecord(p) || !keysAreBounded(p,["protocol","eligible","blocked"]) ||
+      p.protocol!==QUERY_PARTITION_PROTOCOL || !Array.isArray(p.eligible) || !p.eligible.length ||
+      !Array.isArray(p.blocked) || !p.blocked.length || !Array.isArray(numbers) || numbers.length>50 ||
+      p.eligible.length+p.blocked.length!==numbers.length || !Array.isArray(observation.ticketNumbers) ||
+      observation.ticketNumbers.length!==numbers.length || new Set(observation.ticketNumbers).size!==numbers.length ||
+      !observation.ticketNumbers.every(n=>numbers.includes(n)) ||
+      !validQueryCandidates(lease.queryCandidates,numbers,lease.scope)) return false;
+  const seen = new Set();
+  for (const row of p.eligible) {
+    if (!isRecord(row) || !keysAreBounded(row,["number","id","updated"]) || seen.has(row.number) ||
+        !Number.isSafeInteger(row.updated) ||
+        !lease.queryCandidates.some(q=>q.number===row.number && q.id===row.id)) return false;
+    seen.add(row.number);
+  }
+  for (const n of p.blocked) {
+    if (!numbers.includes(n) || seen.has(n)) return false;
+    seen.add(n);
+  }
+  return true;
+}
+function assessmentWithoutWrite(lease) {
+  return lease?.assessmentTrackingProtocol===PREWRITE_REASSESSMENT_PROTOCOL && lease.assessmentOnly===true &&
+    lease.startGuardProtocol===RUN_START_PROTOCOL && Number.isFinite(lease.mcpWorkStartedAt) &&
+    lease.queryCompleted===true && lease.scope?.mode==="new-email-tickets" && !lease.scope.targetTicketNumbers &&
+    !lease.applyIntentObserved && !lease.intentUnsettled && !lease.writeCheckObserved && !operationReferences(lease).length &&
+    !lease.rejectedCallbackUnsafe && !lease.authorizedItems.length && !lease.pendingRead &&
+    [lease.queryInvocationId,lease.preparationObservation?.invocationId].every(id=>
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id ?? "")) &&
+    validValidationPartition(lease,lease.preparationObservation);
+}
+function unattemptedValidationMembers(state,config,report,now) {
+  const m=report.metadata, diagnostics=m?.failureDiagnostics ?? [];
+  const telemetry=m?.mcpExecution;
+  if (!queueRecoveryEnabled(config) || report.status!=="terminal_failure" || m?.failureStage!=="triage_apply" ||
+      state.retryCount || state.dispatchAttempt!==1 || report.attempt!==1 || state.pendingTriggerId!==report.triggerId ||
+      m.operationId || m.resultReference || m.operationStatus || observedTriageDenial(report) ||
+      !diagnostics.some(d=>d.stage==="triage_apply" && d.errorCode==="plan_validation_failed" && d.errorType==="validation") ||
+      !diagnostics.every(d=>d.stage==="triage_apply" && d.errorCode==="plan_validation_failed" && d.errorType==="validation" ||
+        d.stage==="agent_callback" && d.errorCode==="mcp_execution_missing" && d.errorType==="callback_contract" ||
+        d.stage==="agent_run_status" && d.httpStatus===200 && !d.errorCode && !d.errorType && !d.message)) return;
+  const leases=state.runWriteLeases.filter(l=>l.triggerId===report.triggerId);
+  const lease=leases[0], obs=lease?.preparationObservation, numbers=lease?.queryTicketNumbers;
+  if (leases.length!==1 || !assessmentWithoutWrite(lease) || lease.attempt!==report.attempt ||
+      lease.revokedAt!==null || now>=lease.expiresAt || !lease.runId || lease.runId!==state.lastAcceptedTrigger?.runId ||
+      JSON.stringify(lease.scope)!==JSON.stringify(state.pendingTriggerScope) || scopeOverlapsAttention(state,config,lease.scope) ||
+      telemetry && (telemetry.toolName!=="superops_tickets_prepare_triage_plan" ||
+        telemetry.invocationId!==obs.invocationId || telemetry.requestsByType?.write || telemetry.requestsByType?.fallbackWrite ||
+        telemetry.requestTrace?.some(r=>r.operationType==="mutation" || r.type==="write" || r.type==="fallbackWrite")) ||
+      m.ticketsConsidered!==numbers.length || m.ticketsDeferred!==numbers.length || m.ticketsCompleted!==0 ||
+      !Array.isArray(m.ticketOutcomes) || m.ticketOutcomes.length!==numbers.length ||
+      new Set(m.ticketOutcomes.map(t=>t.ticketNumber)).size!==numbers.length ||
+      !m.ticketOutcomes.every(t=>numbers.includes(t.ticketNumber) && t.stage==="triage_apply" &&
+        t.reasonCode==="validation" && ["not_attempted","deferred"].includes(t.outcome)) ||
+      state.dispatchHistory.some(e=>e.batchSequence===batchSequenceFromTriggerId(report.triggerId) &&
+        observedTriageDenial({metadata:e}))) return;
+  const eligible=obs.partition.eligible.filter(row=>
+    m.ticketOutcomes.some(t=>t.ticketNumber===row.number && t.outcome==="not_attempted") &&
+    lease.queryCandidates.some(q=>q.number===row.number && q.created===row.updated)).map(row=>row.number);
+  if (eligible.length) return {lease,eligible};
+}
+function validationRecoveryOrigin(state,scope) {
+  if (!scope?.recoveryTicketId || scope.targetTicketNumbers?.length!==1 ||
+      Date.parse(scope.createdTo)-Date.parse(scope.createdFrom)!==1) return;
+  const number=scope.targetTicketNumbers[0];
+  return state.runWriteLeases.find(lease=>{
+    const grant=lease.validationRecovery;
+    return grant && Number.isFinite(lease.revokedAt) && grant.revokedAt===lease.revokedAt &&
+      grant.invocationId===lease.preparationObservation?.invocationId &&
+      Array.isArray(grant.eligible) && grant.eligible.includes(number) && assessmentWithoutWrite(lease) &&
+      attentionScopes(state).some(f=>triageScopesEqual(f,lease.scope)) &&
+      lease.preparationObservation.partition.eligible.some(t=>t.number===number && t.id===scope.recoveryTicketId &&
+        t.updated===Date.parse(scope.createdFrom)) &&
+      lease.queryCandidates.some(q=>q.number===number && q.id===scope.recoveryTicketId && q.created===Date.parse(scope.createdFrom));
+  });
+}
 function observedClientIssue(lease) {
   const observation = lease?.preparationObservation;
   if (observation?.state !== "unavailable" || !CLIENT_PREPARATION_ISSUES.has(observation.clientIssue) ||
@@ -4559,8 +4704,9 @@ function recoveryEligible(state, config, row, rows, now) {
   // query for a different ticket can overlap a late ticket's timestamp.
   const leases = state.runWriteLeases;
   if (leases.length >= 256 && row.created <= leases[0].issuedAt) return false;
+  const origin = validationRecoveryOrigin(state,scope);
   return !leases.some(lease =>
-    lease.queryTicketNumbers?.includes(row.number) || lease.authorizedItems.includes(row.number) ||
+    (lease!==origin && lease.queryTicketNumbers?.includes(row.number)) || lease.authorizedItems.includes(row.number) ||
     lease.scope?.targetTicketNumbers?.includes(row.number) ||
     operationReferences(lease).some(ref => ref.ticketNumbers?.includes(row.number)) ||
     (!lease.queryCompleted || !Array.isArray(lease.queryTicketNumbers)) &&
@@ -4675,7 +4821,7 @@ async function checkBeforeDispatch(engine, state, now) {
   // means we take the original Agent path for a new notification.
   if (!delayed && heldRetries(state).length >= MAX_RECONCILIATION_HOLDS) return;
   const start = engine.now();
-  const decision = await queueDecision(config, scope, delayed && !afterClient);
+  const decision = await queueDecision(config, scope, delayed && !afterClient, state);
   const checkedAt = engine.now();
   const details = {durationMs: Math.max(0, checkedAt - start), attempt: state.dispatchAttempt + 1};
   // Only a never-dispatched, delayed check may use the older portion of the
@@ -5804,16 +5950,28 @@ var CoordinatorEngine = class {
       if (nextAt2 !== void 0) await this.deps.store.setAlarm(nextAt2);
       return { status: "complete", triggerId: report.triggerId, nextAt: nextAt2 };
     }
-    if (terminalApplyFailureNeedsHumanReconciliation(effectiveReport)) {
+    const mixedValidation = effectiveReport.status==="terminal_failure" && effectiveReport.metadata?.failureStage==="triage_apply" &&
+      state.runWriteLeases.some(l=>l.triggerId===report.triggerId && l.attempt===report.attempt && l.preparationObservation?.partition);
+    const verified = mixedValidation && unattemptedValidationMembers(state,this.deps.config,effectiveReport,now);
+    if (mixedValidation || terminalApplyFailureNeedsHumanReconciliation(effectiveReport)) {
       recordDispatchHistory(state, now, {
         event: "batch_failed",
-        ...resultHistoryDetails(effectiveReport),
-        failureKind: "ambiguous"
+        ...resultHistoryDetails(effectiveReport,verified ? verified.eligible.map(itemKey=>({
+          stage:"preparationValidation",errorCode:"validated_without_apply",itemKey
+        })) : []),
+        failureKind: verified ? "permanent" : "ambiguous"
       }, state.pendingTriggerScope);
       if (state.pendingTriggerScope !== null) {
         recordReconciliationNeedsAttention(state, state.pendingTriggerScope, now, state.retryCount);
       }
-      markFailure(state, "ambiguous", now);
+      if (verified) {
+        // Revoke this attempt atomically with parking the failed window.
+        // The existing one-shot, leave-only review owns any future dispatch.
+        verified.lease.revokedAt=now;
+        verified.lease.validationRecovery={revokedAt:now, invocationId:verified.lease.preparationObservation.invocationId,
+          eligible:verified.eligible};
+      }
+      markFailure(state, verified ? "permanent" : "ambiguous", now);
       const nextAt2 = this.finishCurrent(state, now);
       await this.deps.store.save(state);
       if (nextAt2 !== void 0) await this.deps.store.setAlarm(nextAt2);
@@ -8312,17 +8470,13 @@ var TriageCoordinator = class {
         }
         lease.pendingRead = {...read};
       } else {
-        if (body.invocationId !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(body.invocationId) ||
-            !Array.isArray(body.ticketNumbers) || body.ticketNumbers.length > 50 ||
-            !body.ticketNumbers.every(id => typeof id === "string" && /^\d{1,24}$/.test(id)) ||
-            new Set(body.ticketNumbers).size !== body.ticketNumbers.length ||
-            lease.queryTicketNumbers && JSON.stringify(lease.queryTicketNumbers) !== JSON.stringify(body.ticketNumbers)) {
+        if (body.invocationId !== undefined && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(body.invocationId)) {
           return json({error: "query_correlation_mismatch"}, 409);
         }
-        lease.queryTicketNumbers = body.ticketNumbers;
-        lease.queryCompleted = true;
-        lease.queryInvocationId = body.invocationId;
-        lease.pendingRead = undefined;
+        const observation = freezeQueryPartition(state,lease,body);
+        if (!observation) return json({error:"query_correlation_mismatch"},409);
+        await store.save(state);
+        return json(observation);
       }
       await store.save(state);
       return json({observed: true});
@@ -8330,7 +8484,7 @@ var TriageCoordinator = class {
     if (request.method === "POST" && path === "/internal/run-preparation/observe") {
       let body;
       try { body = await request.json(); } catch { return json({error:"invalid_payload"},400); }
-      if (!isRecord(body) || !keysAreBounded(body,["triggerId","attempt","invocationId","state","ticketNumbers","clientIssue"]) ||
+      if (!isRecord(body) || !keysAreBounded(body,["triggerId","attempt","invocationId","state","ticketNumbers","clientIssue","partition"]) ||
           !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(body.invocationId ?? "") ||
           !["validation_failed","ready","unavailable"].includes(body.state) || !Array.isArray(body.ticketNumbers) ||
           body.ticketNumbers.length<1 || body.ticketNumbers.length>50 ||
@@ -8346,12 +8500,15 @@ var TriageCoordinator = class {
           !Array.isArray(lease.queryTicketNumbers) || body.ticketNumbers.some(id=>!lease.queryTicketNumbers.includes(id)) ||
           lease.preparationObservation?.invocationId!==body.invocationId) return json({error:"preparation_correlation_mismatch"},409);
       const previous = lease.preparationObservation;
+      if (body.partition!==undefined && !validValidationPartition(lease,body))
+        return json({error:"invalid_preparation_partition"},409);
       if (previous.state!=="in_progress" && (previous.state!==body.state || previous.clientIssue!==body.clientIssue ||
+          JSON.stringify(previous.partition)!==JSON.stringify(body.partition) ||
           JSON.stringify(previous.ticketNumbers)!==JSON.stringify(body.ticketNumbers))) {
         return json({error:"preparation_observation_conflict"},409);
       }
       lease.preparationObservation = {invocationId:body.invocationId,state:body.state,ticketNumbers:body.ticketNumbers,
-        ...(body.clientIssue ? {clientIssue:body.clientIssue} : {})};
+        ...(body.clientIssue ? {clientIssue:body.clientIssue} : {}), ...(body.partition ? {partition:body.partition} : {})};
       await store.save(state);
       return json({observed:true});
     }

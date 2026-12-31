@@ -219,6 +219,62 @@ describe("automatic triage write leases", () => {
     expect(invocationId).toMatch(/^[a-f0-9-]{36}$/);
     expect(JSON.stringify(observed)).not.toMatch(/private|subject/);
   });
+  it("never applies an uncorrelated query partition or alters an ordinary read", async () => {
+    const {env,fetcher}=environment();
+    const args={createdFrom:"2026-10-11T09:00:00.000Z",createdTo:"2026-10-11T09:02:00.000Z",
+      status:["New Calls"],sources:["EMAIL"],fieldProfile:"minimal"};
+    const result={records:[{ticketId:"101",displayId:"31",createdTime:"2026-10-11T09:00",subject:"synthetic private"},
+      {ticketId:"102",displayId:"32",createdTime:"2026-10-11T09:00:01"}],pagination:{complete:true},errors:[]};
+    await runWithExecutionContext("superops_tickets_query",()=>runWithTriageLeaseEnvironment(env, async()=>{
+      expect(await recordTriageRunQuery(args,result)).toBeUndefined();
+      expect(fetcher).not.toHaveBeenCalled();
+      await runWithTriageRunContext({triggerId,attempt:1},async()=>{
+        const ok={observed:true,invocationId:getExecutionState()?.invocationId,partitionProtocol:"triage-query-partition-v1",
+          excludedTicketNumbers:["31"],ticketNumbers:["32"]};
+        for (const patch of [{observed:false},{invocationId:"other"},{partitionProtocol:undefined},{ticketNumbers:["31"]},
+          {excludedTicketNumbers:["33"]},{excludedTicketNumbers:["31","31"]},{ticketNumbers:[]}]){
+          fetcher.mockResolvedValueOnce(Response.json({...ok,...patch}));
+          expect(await recordTriageRunQuery(args,result)).toBeUndefined();
+        }
+        fetcher.mockResolvedValueOnce(Response.json(ok));
+        expect(await recordTriageRunQuery(args,result)).toMatchObject({records:[result.records[1]],excludedByPriorOperationCount:1});
+        expect(result.records).toHaveLength(2);
+        const body=await fetcher.mock.calls[0][0].json();
+        expect(body).toMatchObject({candidates:[{number:"31",id:"101",created:Date.parse(args.createdFrom)},
+          {number:"32",id:"102",created:Date.parse(args.createdFrom)+1000}]});
+        expect(JSON.stringify(body)).not.toContain("private");
+      });
+    }));
+  });
+  it("does not report a dry-run partition after a failed read, inconsistent result or possible write",async()=>{
+    const {env,fetcher}=environment();
+    const numbers=["31","32"];
+    const args={batchId:triggerId,policyMode:"email-new-calls-v2",expectedCandidateTicketNumbers:numbers,
+      actions:numbers.map((ticketNumber,i)=>({ticketNumber,expectedTicketId:String(101+i),expectedStatus:"New Calls",
+        contentVerified:true,expectedUpdatedTime:"2026-10-11T09:00:00Z"}))};
+    const common={writeAttempted:false,partialWrite:false,noteAdded:false,physicalWrites:[]};
+    const good={...common,ticketNumber:"31",ticketId:"101",writeMethod:"dryRun",failureStage:null,finalOutcome:"Resolved"};
+    const bad={...common,ticketNumber:"32",writeMethod:null,failureStage:"preparationValidation",
+      preparationIssue:"expected_client_mismatch",finalOutcome:"Blocked"};
+    const value={preparationOnly:true,operationCreated:false,complete:false,ok:false,preparationOutcome:"unavailable",
+      eligibleCandidateTicketNumbers:["31"],deferredCandidateTicketNumbers:["32"],results:[good,bad]};
+    await runWithExecutionContext("superops_tickets_prepare_triage_plan",()=>runWithTriageLeaseEnvironment(
+      {...env,TRIAGE_RUN_START_GUARD_ENABLED:"true"},()=>runWithTriageRunContext({triggerId,attempt:1},async()=>{
+        for (const patch of [{operationCreated:true},{readFailure:{}},{results:[good]},{preparedPlan:{}},
+          {eligibleCandidateTicketNumbers:["32"]},{deferredCandidateTicketNumbers:[]},
+          ...[{writeAttempted:true},{writeMayHaveSucceeded:true},{partialWrite:true},{ticketId:"102"},{physicalWrites:[{}]},
+            {noteAdded:true},{readFailure:{}},{failureStage:"verification"}].map(fields=>({results:[{...good,...fields},bad]})),
+          ...[{preparationIssue:"unknown"},{readFailure:{}},{failureStage:"preparationBudget"},{writeMethod:"updateTicket"}]
+            .map(fields=>({results:[good,{...bad,...fields}]}))]){
+          await recordTriageRunPreparation(args,{...value,...patch});
+        }
+        await recordTriageRunPreparation({...args,policyMode:"scheduled-new-calls-v2"},value);
+        await recordTriageRunPreparation(args,value);
+      })));
+    const bodies=await Promise.all(fetcher.mock.calls.map(([req])=>req.json() as Promise<Record<string,unknown>>));
+    expect(bodies.filter(b=>b.partition)).toEqual([bodies.at(-1)]);
+    expect(bodies.at(-1)).toMatchObject({partition:{eligible:[{number:"31",id:"101"}],blocked:["32"]}});
+  });
   it("projects only validated private journal identity into a pending-query observation", async () => {
     const {env, fetcher} = environment();
     const args = {createdFrom: "2026-10-11T09:00:00.000Z", createdTo: "2026-10-11T09:02:00.000Z",

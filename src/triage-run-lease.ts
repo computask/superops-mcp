@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getExecutionState, recordSubrequestFinish, recordTypedSubrequestStart } from "./execution.js";
 import { currentOwnerHash } from "./operation-store.js";
+import { triageTicketTime } from "./triage-ticket-time.js";
 import { authorizeDispatcherReadRenewals, authorizeDispatcherReadReassessment, observableTerminalRead, TERMINAL_READ_RENEWAL_PROTOCOL, type TerminalReadRenewal } from "./dispatcher-read-journal.js";
 
 export const TRIAGE_RUN_LEASE_PROTOCOL = "triage-run-lease-v1";
 export const TRIAGE_RUN_START_PROTOCOL = "triage-run-start-v1";
 export const TRIAGE_SUBSET_PROTOCOL = "triage-subset-operations-v1";
 export const TRIAGE_REASSESSMENT_PROTOCOL = "triage-prewrite-reassessment-v1";
+export const TRIAGE_QUERY_PARTITION_PROTOCOL = "triage-query-partition-v1";
 export interface TriageLeaseEnvironment {
   TRIAGE_RUN_WRITE_GUARD_ENABLED?: string;
   TRIAGE_RUN_START_GUARD_ENABLED?: string;
@@ -108,6 +110,46 @@ export async function recordTriageRunReadFailure(toolName: string, error: unknow
   } catch { if (counted) recordSubrequestFinish(counted, "observationUnavailable", false); }
 }
 
+const clientIssues = new Set(["expected_client_missing", "expected_client_mismatch", "assigned_client_incomplete", "client_data_unavailable"]);
+
+// A partial proposal never contains an applicable plan. Record only the
+// identities which passed an independent dry run alongside known validation
+// failures. A read failure, incomplete result or ambiguous identity removes
+// the whole proof. Nothing here trusts an Agent's classification of the error.
+function validationPartition(args: Record<string, unknown>, value: Record<string, unknown> | undefined, numbers: string[]) {
+  const execution = getExecutionState();
+  if (!execution || execution.requests.some(r => r.operationType === "mutation" || r.type === "write" || r.type === "fallbackWrite") ||
+      args.policyMode !== "email-new-calls-v2" || numbers.length < 2 ||
+      value?.preparationOnly !== true || value.operationCreated !== false || value.preparationOutcome !== "unavailable" ||
+      value.ok !== false || value.complete !== false || value.preparedPlan !== undefined || value.readFailure ||
+      !Array.isArray(value.results) || value.results.length !== numbers.length ||
+      !Array.isArray(args.actions) || args.actions.length !== numbers.length) return;
+  const eligible: {number: string; id: string; updated: number}[] = [];
+  const blocked: string[] = [];
+  for (const [index, item] of value.results.entries()) {
+    const action = args.actions[index];
+    if (!item || !action || !numbers.includes(item.ticketNumber) || action.ticketNumber !== item.ticketNumber ||
+        item.writeAttempted !== false || item.writeMayHaveSucceeded || item.partialWrite !== false ||
+        item.noteAdded !== false || !Array.isArray(item.physicalWrites) || item.physicalWrites.length || item.readFailure) return;
+    if (item.writeMethod === "dryRun" && item.failureStage === null && !item.preparationIssue &&
+        ["Resolved", "Left"].includes(item.finalOutcome) && item.ticketId === action.expectedTicketId &&
+        typeof item.ticketId === "string" && /^[1-9]\d{0,23}$/.test(item.ticketId) &&
+        action.expectedStatus === "New Calls" && action.contentVerified === true &&
+        Number.isFinite(triageTicketTime(action.expectedUpdatedTime))) {
+      eligible.push({number:item.ticketNumber, id:item.ticketId, updated:triageTicketTime(action.expectedUpdatedTime)});
+    } else if (item.finalOutcome === "Blocked" && item.writeMethod === null &&
+        (item.failureStage === "validation" ||
+          item.failureStage === "preparationValidation" && clientIssues.has(item.preparationIssue))) {
+      blocked.push(item.ticketNumber);
+    } else return;
+  }
+  const ready = eligible.map(row => row.number);
+  if (!ready.length || !blocked.length || new Set([...ready,...blocked]).size !== numbers.length ||
+      JSON.stringify(ready) !== JSON.stringify(value.eligibleCandidateTicketNumbers) ||
+      JSON.stringify(blocked) !== JSON.stringify(value.deferredCandidateTicketNumbers)) return;
+  return {protocol:TRIAGE_QUERY_PARTITION_PROTOCOL, eligible, blocked};
+}
+
 /** Only typed preparation state crosses this boundary. Starting each preparation
  * invalidates older failure evidence; the exact invocation must finish it. A lost
  * observation leaves in_progress and cannot synthesize a failure or permit replay. */
@@ -132,8 +174,9 @@ export async function recordTriageRunPreparation(args: Record<string, unknown>, 
     numbers.length === 1 && Array.isArray(value.results) && value.results.length === 1 ? value.results[0] : null;
   const clientIssue = item?.ticketNumber === numbers[0] && item.failureStage === "preparationValidation" &&
     item.finalOutcome === "Blocked" && item.writeAttempted === false && !item.readFailure &&
-    ["expected_client_missing", "expected_client_mismatch", "assigned_client_incomplete", "client_data_unavailable"].includes(item.preparationIssue)
+    clientIssues.has(item.preparationIssue)
     ? item.preparationIssue as string : undefined;
+  const partition = state === "unavailable" ? validationPartition(args, value, numbers) : undefined;
   let counted: ReturnType<typeof recordTypedSubrequestStart> | undefined;
   try {
     counted = recordTypedSubrequestStart({type: "custom", operationType: "durableObject",
@@ -141,7 +184,7 @@ export async function recordTriageRunPreparation(args: Record<string, unknown>, 
     const stub = env.TRIAGE_RUN_COORDINATOR!.get(env.TRIAGE_RUN_COORDINATOR!.idFromName("supportdesk-global"));
     const response = await stub.fetch(new Request("https://coordinator.internal/internal/run-preparation/observe", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({triggerId:run.triggerId,attempt:run.attempt,invocationId,state,ticketNumbers: numbers,clientIssue}), signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({triggerId:run.triggerId,attempt:run.attempt,invocationId,state,ticketNumbers: numbers,clientIssue,partition}), signal: AbortSignal.timeout(5000),
     }));
     recordSubrequestFinish(counted, response.status, response.ok);
   } catch { if (counted) recordSubrequestFinish(counted, "observationUnavailable", false); }
@@ -149,10 +192,11 @@ export async function recordTriageRunPreparation(args: Record<string, unknown>, 
 
 /** Content-free proof of a complete or durably pending first query. Losing this optional
  * observation leaves the coordinator conservative; it never grants writes. */
-export async function recordTriageRunQuery(args: Record<string, unknown>, result: unknown, readFailure?: unknown, internalFailure?: unknown): Promise<void> {
+export async function recordTriageRunQuery(args: Record<string, unknown>, result: unknown, readFailure?: unknown, internalFailure?: unknown) {
   const env = environments.getStore(), run = runs.getStore();
   if (!run || !triageLeaseCapability(env ?? {}).enforced || !result || typeof result !== "object") return;
-  const value = result as {records?: Array<{displayId?: unknown}>; pagination?: {complete?: boolean}; errors?: unknown[]};
+  const value = result as {records?: Array<{displayId?: unknown; ticketId?: unknown; createdTime?: unknown}>;
+    pagination?: {complete?: boolean; truncated?: boolean}; errors?: unknown[]};
   const single = (value: unknown, expected: string) => value === expected || Array.isArray(value) && value.length === 1 && value[0] === expected;
   const permitted = new Set(["createdFrom", "createdTo", "status", "sources", "fieldProfile", "sortOrder", "timeField", "page", "pageOffset", "maxPages", "maxRecords", "fields"]);
   if (!Array.isArray(value.records) || value.records.length > 50 ||
@@ -171,6 +215,13 @@ export async function recordTriageRunQuery(args: Record<string, unknown>, result
     typeof failure.dispatcherRequestId === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(failure.dispatcherRequestId) &&
     timestamp(failure.nextEligibleAt) && timestamp(failure.readRecoveryDeadlineAt);
   if (!complete && !pending) return;
+  const invocationId = getExecutionState()?.invocationId;
+  const candidates = value.records.map((row, i) => ({number:ticketNumbers[i], id:row.ticketId, created:triageTicketTime(row.createdTime)}));
+  const partition = complete && invocationId && !value.pagination?.truncated && candidates.length &&
+    new Set(candidates.map(row => row.id)).size === candidates.length &&
+    candidates.every(row => typeof row.id === "string" && /^[1-9]\d{0,23}$/.test(row.id) &&
+      row.created >= Date.parse(String(args.createdFrom)) && row.created < Date.parse(String(args.createdTo)))
+    ? {partitionProtocol: TRIAGE_QUERY_PARTITION_PROTOCOL, candidates} : undefined;
   const journal = (internalFailure as {readRecovery?: {journalIdentity?: {workflowHash?: string; payloadHash?: string}}} | undefined)?.readRecovery?.journalIdentity;
   const pendingRead = pending ? {requestId: failure!.dispatcherRequestId, ownerHash: currentOwnerHash(),
     nextEligibleAt: failure!.nextEligibleAt, deadlineAt: failure!.readRecoveryDeadlineAt,
@@ -183,9 +234,25 @@ export async function recordTriageRunQuery(args: Record<string, unknown>, result
     const response = await stub.fetch(new Request("https://coordinator.internal/internal/run-query/observe", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({triggerId:run.triggerId,attempt:run.attempt,createdFrom: args.createdFrom,createdTo: args.createdTo,
-        ...(pendingRead ? {pendingRead} : {ticketNumbers, invocationId: getExecutionState()?.invocationId})}), signal: AbortSignal.timeout(5000),
+        ...(pendingRead ? {pendingRead} : {ticketNumbers, invocationId, ...partition})}), signal: AbortSignal.timeout(5000),
     }));
+    if (!partition || !response.ok) {
+      recordSubrequestFinish(counted, response.status, response.ok);
+      return;
+    }
+    // Only the coordinator can exclude a ticket. Require the exact partition
+    // it froze, with no additions, omissions or reordered candidate numbers.
+    const saved = await response.json() as Record<string, unknown> | null;
     recordSubrequestFinish(counted, response.status, response.ok);
+    const excluded = saved?.excludedTicketNumbers;
+    if (saved?.observed !== true || saved.partitionProtocol !== TRIAGE_QUERY_PARTITION_PROTOCOL ||
+        saved.invocationId !== invocationId || !Array.isArray(excluded) || !excluded.length ||
+        excluded.length > ticketNumbers.length || new Set(excluded).size !== excluded.length ||
+        !excluded.every(id => ticketNumbers.includes(id)) ||
+        JSON.stringify(saved.ticketNumbers) !== JSON.stringify(ticketNumbers.filter(id => !excluded.includes(id)))) return;
+    const records = value.records.filter(row => !excluded.includes(row.displayId));
+    return {...value, records, pagination: {...value.pagination, recordsMatched: records.length, recordsReturned: records.length},
+      excludedByPriorOperationCount: excluded.length};
   } catch { if (counted) recordSubrequestFinish(counted, "observationUnavailable", false); }
 }
 

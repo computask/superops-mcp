@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMcpServer } from "../mcp-server.js";
+import { runWithTriageLeaseEnvironment } from "../triage-run-lease.js";
 vi.mock("../client.js", async importOriginal => ({
   ...await importOriginal<typeof import("../client.js")>(), getClient: vi.fn(),
   getCredentials: vi.fn(() => ({ apiToken: "synthetic", subdomain: "prepare-tests", region: "us" })),
@@ -208,6 +213,67 @@ describe("read-only complete triage preparation", () => {
     const preparedSubset = await prepare(proposal());
     expect(preparedSubset.data.complete).toBe(true); expect(preparedSubset.data.preparedPlan.expectedCandidateTicketNumbers).toEqual(["90101"]);
     expect(mutate).not.toHaveBeenCalled();
+  });
+  it("freezes the same filtered query in MCP and the coordinator and proves a mixed dry run privately", async () => {
+    const source = readFileSync("workers/support-triage-trigger/src/index.js","utf8").replace(/\nexport \{[\s\S]*$/, "");
+    const trigger = runInNewContext(source + ";({TriageCoordinator,createInitialState,subsetOperationId})",
+      {crypto, Request, Response, URL, Date, TextEncoder, TextDecoder, console, structuredClone, AbortSignal});
+    const vars = JSON.parse(readFileSync("workers/support-triage-trigger/wrangler.jsonc","utf8")).vars;
+    const now = Date.now(), triggerId = "triage-7-00000000-0000-4000-8000-000000000007";
+    const previous = "triage-6-00000000-0000-4000-8000-000000000006";
+    const window = {createdFrom:"2026-10-04T08:59:00.000Z",createdTo:"2026-10-04T09:02:00.000Z"};
+    const scope = {...window,mode:"new-email-tickets",source:"EMAIL"};
+    const base = {attempt:1,scope,issuedAt:now-10000,expiresAt:now+200000,revokedAt:null,authorizedItems:[],
+      assessmentTrackingProtocol:"triage-prewrite-reassessment-v1",assessmentOnly:true};
+    const storage = {value:{...trigger.createInitialState(),pending:true,executionPhase:"awaiting_result",
+      pendingTriggerId:triggerId,pendingTriggerScope:scope,dispatchAttempt:1,
+      runWriteLeases:[{...base,triggerId:previous,operationReference:{operationId:trigger.subsetOperationId(previous,["90100"]),
+        ownerHash:"1234abcd",ticketNumbers:["90100"]}},{...base,triggerId}]},
+      async get(){return structuredClone(this.value);}, async put(_key:string, value:unknown){this.value=structuredClone(value);},
+      sql:{exec:()=>({toArray:()=>[],one:()=>({event_id:0})})}};
+    const coordinator = new trigger.TriageCoordinator({storage},vars);
+    const observed:string[]=[];
+    const env = {TRIAGE_RUN_START_GUARD_ENABLED:"true",TRIAGE_RUN_WRITE_GUARD_ENABLED:"true",TRIAGE_RUN_COORDINATOR:{
+      idFromName:(name:string)=>name,get:()=>({fetch:async(req:Request)=>{
+        observed.push(await req.clone().text());
+        return coordinator.fetch(req);
+      }})}};
+    const tickets = ["90102","90101","90100"].map((displayId,i)=>{
+      const time = i===2 ? "2026-10-04T09:00Z" : "2026-10-04T09:00:0"+(2-i)+"Z";
+      return {...original,ticketId:"500"+displayId,displayId,source:"EMAIL",createdTime:time,updatedTime:time};
+    });
+    query.mockImplementation(async (document:string,variables:{input?:{ticketId?:string}})=>{
+      if (document.includes("getTicketList")) return {getTicketList:{tickets,listInfo:{page:1,pageSize:100,totalCount:3,hasMore:false}}};
+      if (document.includes("getFields")) return {getFields:fields()};
+      return {getTicket:tickets.find(t=>t.ticketId===variables?.input?.ticketId)};
+    });
+    const server=createMcpServer(), client=new Client({name:"synthetic-overlap",version:"1"});
+    const [a,b]=InMemoryTransport.createLinkedPair(); await server.connect(a); await client.connect(b);
+    const rpc=async(name:string,args:Record<string,unknown>)=>{
+      const response=await runWithTriageLeaseEnvironment(env,()=>client.callTool({name,arguments:{
+        ...args,triageCapture:{triggerId,attempt:1}}})) as {content:Array<{text:string}>};
+      return JSON.parse(response.content[0].text);
+    };
+    try {
+      const result=await rpc("superops_tickets_query",{...window,fieldProfile:"minimal",sources:["EMAIL"],status:["New Calls"]});
+      expect(result).toMatchObject({pagination:{complete:true,recordsMatched:2,recordsReturned:2},excludedByPriorOperationCount:1});
+      expect(result.records.map((r:{displayId:string})=>r.displayId)).toEqual(["90102","90101"]);
+      expect(storage.value.runWriteLeases[1].queryTicketNumbers).toEqual(["90102","90101"]);
+      const actions=tickets.slice(0,2).reverse().map((t,i)=>({...proposal().actions[0],ticketNumber:t.displayId,
+        expectedTicketId:t.ticketId,expectedUpdatedTime:t.updatedTime,historyAssessment:pausedHistoryFromInstructions(),
+        expectedClient:i===1?"Synthetic mismatch":t.client.name}));
+      const partial=await rpc("superops_tickets_prepare_triage_plan",{batchId:triggerId,policyMode:"email-new-calls-v2",
+        expectedCandidateTicketNumbers:["90102","90101"],actions});
+      expect(partial).toMatchObject({complete:false,operationCreated:false,eligibleCandidateTicketNumbers:["90101"],
+        deferredCandidateTicketNumbers:["90102"]});
+      expect(partial.preparedPlan).toBeUndefined();
+      expect(partial.results[1].preparationIssue).toBe("expected_client_mismatch");
+      expect(storage.value.runWriteLeases[1].preparationObservation).toMatchObject({state:"unavailable",
+        partition:{protocol:"triage-query-partition-v1",eligible:[{number:"90101",id:"50090101",
+          updated:Date.parse("2026-10-04T09:00:01Z")}],blocked:["90102"]}});
+      expect(observed.join(" ")).not.toMatch(/Synthetic|summary|clientName|subject|expectedClient|noteBody/i);
+      expect(mutate).not.toHaveBeenCalled();
+    } finally {await client.close();await server.close();}
   });
   it("rejects unsafe policy overrides and public notes before reads", async () => {
     const input = proposal(); input.actions[0].isPublicNote = true;

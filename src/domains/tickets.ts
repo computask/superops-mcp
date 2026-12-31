@@ -3993,6 +3993,10 @@ async function getTicketOptionFieldsForTool(
       },
     };
   } catch (error) {
+    // The continuation runner must see the original pending receipt or
+    // execution stop, including a cold metadata read after NoteVerified.
+    // A generic field-options failure here would terminalize a saved write.
+    if (isExecutionStopError(error)) throw error;
     lastError = error;
     retryAfterPresent = (error instanceof SuperOpsHttpError || error instanceof SuperOpsError) &&
       typeof error.retryAfter === "number" && Number.isFinite(error.retryAfter);

@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const source=readFileSync(new URL('./src/index.js',import.meta.url),'utf8');
 const exposed='CoordinatorEngine,createInitialState,loadConfig,reviewQueue,publicQueueReview,readQueueService,normalizeState,'+
-  'scheduleQueueRecovery,recoverySummary,checkRunWriteLease,normalizedTriageRunScope,recoveryScope,recoveryEligible,subsetOperationId,'+
+  'scheduleQueueRecovery,recoverySummary,checkRunWriteLease,normalizedTriageRunScope,recoveryScope,recoveryEligible,subsetOperationId,freezeQueryPartition,'+
   'retainRetry,heldRetries,queuedOverlapsReconciliationHold,scopeOverlapsAttention,parkRetryForDisjointQueue,'+
   'promoteReconciliationHold,promoteDueDeferredDispatch,nextScheduledAt,safeCoordinatorStatus,parseTriageResultReport,buildAgentInput,partitionFreshEmail';
 const mod=await import('data:text/javascript;base64,'+Buffer.from(source+'\nexport {'+exposed+'};').toString('base64'));
@@ -610,9 +610,11 @@ test('waiting ordinary mail cannot get an early dispatch or take the place of an
     assert.equal(f.calls.length,0);
   }
 });
-test('rolling arrivals dispatch 80 distinct synthetic renewals once in groups of at most three',async()=>{
-  // Simulate both event streams. The only external behaviour modelled is
-  // ticket visibility and a successful callback after each busy interval.
+for (const settleDelay of [0,190000]) test('80 rolling renewals dispatch once in threes or fewer with settlement delay '+settleDelay,async()=>{
+  // A pending handoff can leave earlier items visible for more than one
+  // subsequent dispatch. Advance the clock separately for settlement.
+  const settling=new Map();
+  let filtered=0;
   const f=fixture();
   const rows=Array.from({length:80},(_,i)=>row(i+1,start+6000+
     Math.floor(i/4)*125000+[0,5500,17000,28000][i%4]));
@@ -625,14 +627,24 @@ test('rolling arrivals dispatch 80 distinct synthetic renewals once in groups of
   f.engine.deps.agent.getRunDiagnostics=async()=>({status:'in_progress',httpStatus:200});
   let incoming=0,run=null,steps=0;
   for(;steps<600;steps++){
-    const next=Math.min(arrivals[incoming]??Infinity,run?.end??Infinity,f.alarms.at(-1)??Infinity);
+    const next=Math.min(arrivals[incoming]??Infinity,run?.end??Infinity,f.alarms.at(-1)??Infinity,...settling.values());
     if(!Number.isFinite(next))break;
     f.at(Math.max(next,f.now));
-    if(next===arrivals[incoming]){
+    if ([...settling.values()].includes(next)) {
+      for (const [id,at] of settling) if (at===next) {assert(open.delete(id));settling.delete(id);}
+    }else if(next===arrivals[incoming]){
       await f.accept('arrival-'+(++incoming));
     }else if(run&&next===run.end){
-      for(const ticket of run.tickets)assert(open.delete(ticket.id));
-      const ack=await f.engine.reportResult({status:'complete',triggerId:run.id,attempt:1});
+      const members=run.tickets.map(t=>t.number);
+      for(const ticket of run.tickets) {
+        if (settleDelay) settling.set(ticket.id,f.now+settleDelay);
+        else assert(open.delete(ticket.id));
+      }
+      const ack=await f.engine.reportResult({status:'complete',triggerId:run.id,attempt:1,...(settleDelay?{metadata:{
+        failureStage:'operation_continuation',operationId:mod.subsetOperationId(run.id,members),
+        ticketsConsidered:members.length,ticketsCompleted:0,ticketsDeferred:members.length,
+        operationStatus:{state:'Rescheduled',continuationRequired:true,pendingCount:members.length,
+          partialWriteCount:1,ambiguousWriteCount:0,ticketNumbers:members}}}:{})});
       assert.equal(ack.status,'complete');
       run=null;
     }else{
@@ -643,7 +655,11 @@ test('rolling arrivals dispatch 80 distinct synthetic renewals once in groups of
       assert.equal(run,null,'overlapping Agent starts');
       assert.equal(f.calls.length,before+1);
       const [id,scope,attempt]=f.calls.at(-1);
-      const tickets=visible().filter(r=>iso(r.created)>=scope.createdFrom&&iso(r.created)<scope.createdTo);
+      const observed=visible().filter(r=>iso(r.created)>=scope.createdFrom&&iso(r.created)<scope.createdTo);
+      const frozen=freeze(f,observed);
+      filtered+=frozen.excludedTicketNumbers.length;
+      const tickets=observed.filter(r=>frozen.ticketNumbers.includes(r.number));
+      assert(admit(f,id,frozen.ticketNumbers).allowed);
       assert.equal(attempt,1);
       assert(tickets.length>0&&tickets.length<=3,'unexpected window size '+tickets.length);
       for(const ticket of tickets){
@@ -657,6 +673,7 @@ test('rolling arrivals dispatch 80 distinct synthetic renewals once in groups of
   assert.equal(run,null);
   assert.equal(sent.size,80);
   assert.equal(open.size,0);
+  if (settleDelay) assert(filtered>0);
   assert.equal(f.state.attentionBlockedWindow,null);
   assert(!f.state.pending&&!f.state.queuedPending&&!mod.heldRetries(f.state).length);
   assert.equal(f.state.needsAttentionCount,0);
@@ -730,6 +747,148 @@ test('an incomplete or throttled burst review never shortens the original retry 
 });
 const untouched = (i=1, age=844000) => ({...row(i,start-age), untouched:true});
 const clear = {status:'complete',marker:'absent',noNotes:true};
+const protocol = 'triage-query-partition-v1';
+const queryId='00000000-0000-4000-8000-000000000111';
+function freeze(f,rows) {
+  const lease=f.state.runWriteLeases.at(-1);
+  Object.assign(lease,{startGuardProtocol:'triage-run-start-v1',mcpWorkStartedAt:f.now});
+  return mod.freezeQueryPartition(f.state,lease,{invocationId:queryId,partitionProtocol:protocol,
+    ticketNumbers:rows.map(t=>t.number),candidates:rows.map(({number,id,created})=>({number,id,created}))});
+}
+function admit(f,triggerId,ids) {
+  return mod.checkRunWriteLease(f.state,f.config,{triggerId,attempt:1,expectedTicketNumbers:ids,
+    operationReference:{operationId:mod.subsetOperationId(triggerId,ids),ownerHash:'1234abcd'}},f.now);
+}
+test('an operation continues after the callback while all three new tickets get their own first pass',async()=>{
+  const f=fixture(), busy=row(1,start-5000), fresh=[row(2,start+18000),row(3,start+29000),row(4,start+72000)];
+  f.replies.push([busy],[busy,...fresh]);
+  await f.accept('first');await f.wake();
+  const first=f.calls[0][0];
+  freeze(f,[busy]);
+  assert(admit(f,first,[busy.number]).allowed);
+  f.at(start+20000);await f.accept('second');
+  f.at(start+70000);await f.accept('third');
+  f.at(start+125000);
+  await f.engine.reportResult({status:'complete',triggerId:first,attempt:1,metadata:{failureStage:'operation_continuation',
+    ticketsConsidered:1,ticketsCompleted:0,ticketsDeferred:1,operationId:mod.subsetOperationId(first,[busy.number]),
+    operationStatus:{state:'Running',continuationRequired:true,pendingCount:1,failedCount:0,partialWriteCount:1,ambiguousWriteCount:0,
+      humanReconciliationRequired:false,ticketNumbers:[busy.number]}}});
+  f.seed(mod.normalizeState(JSON.parse(JSON.stringify(f.state))));
+  assert.equal((await f.wake()).status,'accepted');
+  const second=f.calls[1][0], rows=[...fresh,busy], numbers=fresh.map(t=>t.number);
+  assert.equal(f.state.reconciliationHold,null);
+  assert(!f.state.dispatchHistory.some(e=>e.event==='queue_check_split'));
+  assert.deepEqual(freeze(f,rows),{observed:true,partitionProtocol:protocol,invocationId:queryId,
+    ticketNumbers:numbers,excludedTicketNumbers:[busy.number]});
+  assert.deepEqual(freeze(f,fresh).ticketNumbers,numbers,'the prior operation may finish between reads');
+  assert.equal(freeze(f,[...fresh,row(5,start+71000)]),null,'no late widening');
+  assert.equal(freeze(f,[{...fresh[0],id:'5001'},...fresh.slice(1)]),null,'no identity changes');
+  assert(!admit(f,second,[busy.number]).allowed);
+  assert(admit(f,second,numbers).allowed);
+  assert(admit(f,first,[busy.number]).allowed);
+  assert.equal(f.calls.length,2);
+});
+test('a repeat notification for an owned item uses the ingestion check without another Agent',async()=>{
+  const f=fixture(), t=row();
+  f.seed({runWriteLeases:[{triggerId:'previous',attempt:1,issuedAt:start-3000,expiresAt:start+200000,
+    revokedAt:null,authorizedItems:[t.number]}]});
+  f.replies.push([t],[t]);await f.accept('repeat');await f.wake();await f.wake();
+  assert.equal(f.calls.length,0);
+  assert.deepEqual(f.paths,['/queue','/queue']);
+});
+async function mixedValidation(change=()=>{}) {
+  const f=fixture(), rows=[untouched(1,51000),untouched(2,27000),untouched(3,15000)];
+  f.replies.push(rows);
+  await f.accept('mixed');await f.wake();
+  const {ticketNumbers}=freeze(f,rows), lease=f.state.runWriteLeases[0];
+  lease.nonReadWorkObserved=true;
+  lease.preparationObservation={invocationId:preparationId,state:'unavailable',ticketNumbers,
+    partition:{protocol,eligible:rows.slice(0,2).map(({number,id,updated})=>({number,id,updated})),blocked:['103']}};
+  const metadata={failureStage:'triage_apply',ticketsConsidered:3,ticketsCompleted:0,ticketsDeferred:3,
+    ticketOutcomes:ticketNumbers.map((ticketNumber,i)=>({ticketNumber,outcome:i===2?'deferred':'not_attempted',
+      stage:'triage_apply',reasonCode:'validation'})),
+    failureDiagnostics:[{stage:'triage_apply',errorType:'validation',errorCode:'plan_validation_failed'}]};
+  change(lease,metadata,f);
+  f.at(start+90000);
+  const result=await f.engine.reportResult({triggerId:lease.triggerId,attempt:1,status:'terminal_failure',metadata});
+  f.seed(mod.normalizeState(JSON.parse(JSON.stringify(f.state))));
+  f.at(start+12*minute);
+  f.replies.push(rows,clear,clear,clear);
+  const review=await mod.reviewQueue(f.config,null,f.now);
+  return {f,rows,review,result};
+}
+test('a partial validation with missing timing admits only proven untouched members, once each, after fresh checks',async()=>{
+  const {f,rows,review,result}=await mixedValidation();
+  assert.equal(result.status,'terminal_failure');
+  const failed=f.state.runWriteLeases[0];
+  assert.deepEqual(failed.validationRecovery?.eligible,['101','102']);
+  assert.equal(failed.revokedAt,start+90000);
+  assert.equal(f.state.lastResultReport.metadata.mcpExecution,undefined);
+  assert(f.state.dispatchHistory.some(e=>e.event==='batch_failed' && e.failureDiagnostics.some(d=>d.errorCode==='mcp_execution_missing')));
+  assert.deepEqual(f.state.dispatchHistory.find(e=>e.event==='batch_failed').failureDiagnostics
+    .filter(d=>d.errorCode==='validated_without_apply').map(d=>d.itemKey),['101','102']);
+  assert(!admit(f,failed.triggerId,['101']).allowed);
+  assert(mod.scopeOverlapsAttention(f.state,f.config,failed.scope));
+  assert(mod.scopeOverlapsAttention(f.state,f.config,mod.recoveryScope(rows[2])));
+  for (const row of rows.slice(0,2)) {
+    const current={...review,at:f.now};
+    assert(mod.scheduleQueueRecovery(f.state,f.config,current,f.now));
+    assert.deepEqual(f.state.pendingTriggerScope,mod.recoveryScope(row));
+    f.seed(mod.normalizeState(JSON.parse(JSON.stringify(f.state))));
+    f.replies.push(rows,clear);
+    assert.equal((await f.wake(f.now)).status,'accepted');
+    assert.deepEqual(f.calls.at(-1)[1],mod.recoveryScope(row));
+    const run=f.calls.at(-1)[0];
+    freeze(f,[row]);
+    await f.engine.reportResult({triggerId:run,attempt:1,status:'complete'});
+    f.at(f.now+5*minute);
+  }
+  assert.equal(f.calls.length,3);
+  assert.equal(f.state.emailRecoveryClaims.length,2);
+  assert(!mod.scheduleQueueRecovery(f.state,f.config,{...review,at:f.now},f.now));
+  assert(mod.scopeOverlapsAttention(f.state,f.config,failed.scope));
+});
+test('authoritative partial preparation also isolates a validation failure with intact telemetry',async()=>{
+  const {f,review}=await mixedValidation((_,m)=>{m.mcpExecution={toolName:'superops_tickets_prepare_triage_plan',invocationId:preparationId}});
+  assert.equal(f.state.pending,false);
+  assert(mod.scheduleQueueRecovery(f.state,f.config,review,f.now));
+});
+test('a validation grant cannot pass any other fence, changed revision or prior activity',async()=>{
+  const {f,review,rows}=await mixedValidation();
+  const [t]=rows, scope=mod.recoveryScope(t);
+  const eligible=(s=f.state,row=t)=>mod.recoveryEligible(s,f.config,row,rows,f.now);
+  assert(eligible());
+  assert(!eligible(f.state,{...t,id:'90091'}));
+  assert(!eligible(f.state,{...t,untouched:false}));
+  assert(!eligible(f.state,{...t,updated:t.updated+1000}));
+  assert(!eligible({...f.state,needsAttentionScopes:[...f.state.needsAttentionScopes,scope]}));
+  assert(!eligible({...f.state,runWriteLeases:[...f.state.runWriteLeases,
+    {scope,queryCompleted:true,queryTicketNumbers:[t.number],authorizedItems:[]}]}));
+  assert(mod.scheduleQueueRecovery(f.state,f.config,review,f.now));
+  f.replies.push(rows,'present');
+  assert.equal((await f.wake(f.now)).status,'complete');
+  assert.equal(f.calls.length,1);
+});
+for (const [risk,change] of Object.entries({
+  intent:l=>l.applyIntentObserved=true, write:l=>l.writeCheckObserved=true, authorized:l=>l.authorizedItems.push('101'),
+  unsettled:l=>l.intentUnsettled=true, priorOperation:l=>l.operationReferences=[{operationId:l.triggerId}],
+  work:l=>l.assessmentOnly=false, noGuard:l=>delete l.startGuardProtocol, lost:l=>delete l.preparationObservation,
+  pending:l=>l.pendingRead={}, revoked:l=>l.revokedAt=start, unsafe:l=>l.rejectedCallbackUnsafe=true,
+  incomplete:l=>l.preparationObservation.state='in_progress', untrusted:l=>delete l.preparationObservation.partition,
+  duplicate:l=>l.preparationObservation.partition.blocked=['101'],
+  wrongId:l=>l.preparationObservation.partition.eligible[0].id='99999',
+  mismatch:(_,m)=>m.mcpExecution={toolName:'superops_tickets_prepare_triage_plan',invocationId:queryId},
+  writeCount:(_,m)=>m.mcpExecution={toolName:'superops_tickets_prepare_triage_plan',invocationId:preparationId,requestsByType:{write:1}},
+  writeTrace:(_,m)=>m.mcpExecution={toolName:'superops_tickets_prepare_triage_plan',invocationId:preparationId,requestTrace:[{operationType:'mutation'}]},
+  denial:(_,m)=>m.failureDiagnostics.push({stage:'triage_apply',errorType:'risk_gate',errorCode:'unacceptable_risk'}),
+  missingOutcome:(_,m)=>m.ticketOutcomes.pop(), unknown:(_,m)=>m.ticketOutcomes[1].reasonCode='unknown',
+  missingCode:(_,m)=>m.failureDiagnostics=[], ambiguous:(_,m)=>m.ticketOutcomes[0].outcome='failed'
+})) test('mixed validation stays protected for '+risk,async()=>{
+  const {f,review}=await mixedValidation(change);
+  assert.equal(f.state.runWriteLeases[0].validationRecovery,undefined);
+  assert(!mod.scheduleQueueRecovery(f.state,f.config,review,f.now));
+  assert.equal(f.state.pending,false,'no whole-batch retries');
+});
 async function reviewOne(f,t=untouched(),proof=clear) {
   f.replies.push([t],proof);
   return mod.reviewQueue(f.config,null,start);
@@ -868,6 +1027,19 @@ test('recovery lease checks the actual query, live identity, untouched revision 
   assert(allowed({...write,recoveryProof:{...proof,updatedTime:iso(start)}}));
   assert(!allowed({...write,recoveryProof:undefined}));
   assert(allowed({...input,itemKey:t.number}));
+});
+test('single-ticket recovery accepts a canonical exact-minute timestamp and only that revision',async()=>{
+  const t=untouched(1,15*minute), f=fixture(), review=await reviewOne(f,t);
+  assert(mod.scheduleQueueRecovery(f.state,f.config,review,start));
+  f.replies.push([t],clear);await f.wake(start);
+  const triggerId=f.calls[0][0],timestamp=iso(t.created).slice(0,16);
+  freeze(f,[t]);
+  assert(admit(f,triggerId,[t.number]).allowed);
+  const check=updatedTime=>mod.checkRunWriteLease(f.state,f.config,{triggerId,attempt:1,itemKey:t.number,
+    ticketSource:'EMAIL',ticketCreatedTime:timestamp,recoveryProof:{ticketId:t.id,updatedTime},
+    operationReference:{operationId:mod.subsetOperationId(triggerId,[t.number]),ownerHash:'1234abcd'}},start+1).allowed;
+  assert(!check(timestamp+':01'));
+  assert(check(timestamp));
 });
 test('persistent missing notes remain visible with bounded reads and expire on revision changes',async()=>{
   const f=fixture(), t=untouched(), rows=[t];

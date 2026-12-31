@@ -1,5 +1,42 @@
 # Email triage trigger — Git deployment
 
+## 31 December 2026 · Overlapping operations and validation failures
+
+The previous trigger at 7caaf00 had module SHA-256
+80bce60cf4f761e864dcf4f77bbd4129a1c5e82ba84fd588ea2f08f36c9107cc.
+
+An Agent can report a successful handoff while the approved operation is
+still finishing its private note or status change. The queue check excludes
+the exact operation members before sizing a burst. The private query
+observation freezes the remaining numbers, immutable IDs and creation
+times. MCP returns only that agreed selection. A write lease also rejects
+a claim on another operation's ticket. A query alone reserves no tickets.
+The original operation can continue through its existing checkpoints.
+
+On a mixed validation failure, the Agent can still prepare one fresh
+proposal for the valid subset before any intent or apply. If it stops
+instead, the coordinator can mark individual candidates for the existing
+one-ticket queue review. This requires a complete matching query and
+read-only preparation, a validated dry run per eligible identity, an
+explicit unattempted outcome and a guarded first attempt with no intent,
+write check, admission, operation or denial. The coordinator revokes the
+original attempt and retains its failure and missing telemetry. Only the
+matching candidate can pass that specific fence. Client failures, unknown
+outcomes and overlapping incidents stay protected. Historical failures
+without the private evidence are ineligible.
+
+The existing queue review still requires an untouched, unassigned and
+unanswered email, no notes, fresh checks and a single-use claim. It only
+allows classification and a private note in New Calls. The normal policy
+continues to govern the first pass. No new schedules or credentials are
+needed. Both Workers can roll out separately. Older observations cannot
+grant recovery.
+
+The rolling 80-ticket test now also leaves earlier operations visible for
+190 seconds after each handoff. These are scheduling simulations. The
+MCP integration test drives the coordinator with synthetic query and
+preparation results. Neither test measures production throughput.
+
 ## 30 December 2026 · Arrivals during a burst
 
 The previous trigger at b02be82 had module SHA-256
@@ -104,8 +141,9 @@ and the aggregate recovery state are in coordinator.queueReview.
 
 Both routes require a unique timestamp, unchanged creation revision,
 unassigned and unanswered EMAIL in New Calls, no notes of any kind, and
-no prior matching candidate, known operation, conflicting hold or ambiguous
-coverage. The queue and notes must pass again at dispatch. The write lease
+no known operation, conflicting hold or ambiguous coverage. A prior matching
+candidate blocks recovery except for the verified validation case above.
+The queue and notes must pass again at dispatch. The write lease
 checks the observed singleton query and MCP proof of the same immutable ID,
 the initial revision and a verified leave-only plan. Normal private note,
 concurrency, client and operation guards still apply. No automatic resolution
@@ -397,7 +435,7 @@ callback. Terminal retry runs also bypass stale-run recovery, because their
 callback already selected the safe recovery path. The awaiting-result watchdog,
 ambiguous-write protections, active-run exclusion and immutable window remain.
 Current module SHA-256:
-80bce60cf4f761e864dcf4f77bbd4129a1c5e82ba84fd588ea2f08f36c9107cc.
+f4f3fcd7a4c2b1326e81fcef6ac1e22e7b93b6929d4aa7bf6f03d9b9d3641ed8.
 `recovery-checks.mjs` exercises the actual module with synthetic storage/Agent
 responses; no production test endpoint is introduced. Revert this reviewed
 commit through Git for rollback. Existing attention records are not cleared.

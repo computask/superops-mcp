@@ -2449,6 +2449,41 @@ describe("deterministic end-to-end apply-triage harness", () => {
     }
   });
 
+  it.each(["pending", "budget"])("keeps NoteVerified when a cold field lookup stops for %s", async kind => {
+    const harness = new TriageHarness(`field-read-after-note-${kind}`);
+    await harness.seedCheckpoint("NoteAdded");
+    const original = SuperOpsClient.prototype.query;
+    let stopped = false;
+    const spy = vi.spyOn(SuperOpsClient.prototype, "query").mockImplementation(async function(this: SuperOpsClient, query, variables) {
+      if (!stopped && query.includes("getFields")) {
+        stopped = true;
+        if (kind === "pending") {
+          const error = new DispatcherPendingError("saved-field-receipt", "saved-field-key", "running", 1);
+          error.readRecovery = {durable:true, nextEligibleAt:new Date(Date.now() + 1000).toISOString()};
+          throw error;
+        }
+        throw new ExecutionBudgetExceededError(getExecutionState()!, 1);
+      }
+      return original.call(this, query, variables);
+    });
+    try {
+      await harness.resume();
+      const waiting = await harness.record();
+      expect(stopped).toBe(true);
+      expect(waiting).toMatchObject({state:"Rescheduled", failedItems:[], pendingItems:[TICKET_NUMBER]});
+      expect(waiting.itemStates[TICKET_NUMBER].stage).toBe("NoteVerified");
+      if (kind === "pending") expect(waiting.itemStates[TICKET_NUMBER].errorClass).toBe("DispatcherReadPending");
+      expect(harness.history.kinds("superops.write.")).toEqual([]);
+      const terminal = await harness.resumeUntilTerminal();
+      expect(terminal.state).toBe("Completed");
+      expect(itemResult(terminal)).toMatchObject({finalOutcome:"Resolved", finalVerificationState:"Verified", suppressCloseNotificationIncluded:true});
+      expect(harness.history.kinds("superops.write.")).toEqual(["superops.write.status"]);
+      harness.assertGlobalInvariants(terminal);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   const checkpoints = [
     ["PreflightValidated", 1, 1, 1],
     ["ClassificationWriteStarted", 0, 1, 1],
